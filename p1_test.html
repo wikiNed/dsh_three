@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>P1 · three r187 WebGPU 骨架</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#0a0a0b}
+  #out{position:fixed;left:12px;top:12px;color:#9fe0a0;font:12px/1.5 monospace;white-space:pre;z-index:9}
+  #err{position:fixed;left:12px;bottom:12px;color:#ff8a8a;font:12px/1.5 monospace;white-space:pre-wrap;max-width:70vw;z-index:9}
+</style>
+</head>
+<body>
+<pre id="out"></pre>
+<pre id="err"></pre>
+
+<script type="importmap">
+{
+  "imports": {
+    "three/webgpu": "https://unpkg.com/three@0.187.0/build/three.webgpu.js",
+    "three/tsl": "https://unpkg.com/three@0.187.0/build/three.tsl.js"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three/webgpu';
+
+const out = document.getElementById('out');
+const errBox = document.getElementById('err');
+const say = (s) => { out.textContent += s + '\n'; };
+
+window.__p1 = { ok: false, stage: 'boot' };
+
+async function main() {
+  say('three r' + THREE.REVISION);
+  say('WebGPURenderer = ' + (typeof THREE.WebGPURenderer));
+
+  const renderer = new THREE.WebGPURenderer({ antialias: true, alpha: false });
+  renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+  renderer.setSize(innerWidth, innerHeight);
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.0;
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+  window.__p1.stage = 'init';
+  await renderer.init();
+  say('init() ok · backend = ' + renderer.backend?.constructor?.name);
+  say('isWebGPUBackend = ' + !!renderer.backend?.isWebGPUBackend);
+  document.body.appendChild(renderer.domElement);
+
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x0d0d10);
+
+  const camera = new THREE.PerspectiveCamera(45, innerWidth / innerHeight, 0.05, 200);
+  camera.position.set(3.4, 2.3, 4.2);
+  camera.lookAt(0, 0.9, 0);
+
+  /* ---- 地面 ---- */
+  const floorMat = new THREE.MeshStandardNodeMaterial({ color: 0x8a6a48, roughness: 0.72, metalness: 0.0 });
+  const floor = new THREE.Mesh(new THREE.BoxGeometry(9, 0.2, 9), floorMat);
+  floor.position.y = -0.1;
+  floor.receiveShadow = true;
+  scene.add(floor);
+
+  /* ---- 两堵墙，验证阴影朝向 ---- */
+  const wallMat = new THREE.MeshStandardNodeMaterial({ color: 0xb9b0a0, roughness: 0.95, metalness: 0.0 });
+  const wallL = new THREE.Mesh(new THREE.BoxGeometry(0.2, 3.2, 9), wallMat);
+  wallL.position.set(-4.5, 1.6, 0);
+  wallL.castShadow = wallL.receiveShadow = true;
+  scene.add(wallL);
+
+  const wallB = new THREE.Mesh(new THREE.BoxGeometry(9, 3.2, 0.2), wallMat);
+  wallB.position.set(0, 1.6, -4.5);
+  wallB.castShadow = wallB.receiveShadow = true;
+  scene.add(wallB);
+
+  /* ---- 主体：圆角盒子近似（用倒角后的 box 观察高光） ---- */
+  const bodyMat = new THREE.MeshStandardNodeMaterial({ color: 0xd8cfc0, roughness: 0.42, metalness: 0.05 });
+  const body = new THREE.Mesh(new THREE.BoxGeometry(1.4, 1.0, 1.4, 8, 8, 8), bodyMat);
+  body.position.set(0, 0.5, 0);
+  body.castShadow = body.receiveShadow = true;
+  scene.add(body);
+
+  const ballMat = new THREE.MeshStandardNodeMaterial({ color: 0x9aa6b4, roughness: 0.18, metalness: 1.0 });
+  const ball = new THREE.Mesh(new THREE.SphereGeometry(0.42, 48, 32), ballMat);
+  ball.position.set(1.35, 0.42, 0.55);
+  ball.castShadow = ball.receiveShadow = true;
+  scene.add(ball);
+
+  /* ---- 光照 ---- */
+  const sun = new THREE.DirectionalLight(0xffd9a8, 4.0);
+  sun.position.set(6.5, 7.2, 5.0);
+  sun.castShadow = true;
+  sun.shadow.mapSize.set(2048, 2048);
+  sun.shadow.camera.left = -7;
+  sun.shadow.camera.right = 7;
+  sun.shadow.camera.top = 7;
+  sun.shadow.camera.bottom = -7;
+  sun.shadow.camera.near = 0.5;
+  sun.shadow.camera.far = 30;
+  sun.shadow.bias = -0.0005;
+  sun.shadow.normalBias = 0.02;
+  scene.add(sun);
+  scene.add(sun.target);
+
+  const fill = new THREE.HemisphereLight(0x9db9dc, 0x2a1c11, 0.5);
+  scene.add(fill);
+
+  const rim = new THREE.PointLight(0x8fb4ff, 18, 12, 2);
+  rim.position.set(-2.6, 2.2, -2.4);
+  scene.add(rim);
+
+  /* ---- 环境贴图（程序化 PMREM，验证 IBL 链路） ---- */
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  const envScene = new THREE.Scene();
+  envScene.background = new THREE.Color(0x223040);
+  const envRT = pmrem.fromScene(envScene, 0.04);
+  scene.environment = envRT.texture;
+  say('PMREM ok');
+
+  addEventListener('resize', () => {
+    camera.aspect = innerWidth / innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(innerWidth, innerHeight);
+  });
+
+  let frames = 0;
+  renderer.setAnimationLoop(() => {
+    ball.rotation.y += 0.006;
+    renderer.render(scene, camera);
+    frames++;
+    if (frames === 1) say('first frame rendered');
+    if (frames === 6) {
+      say('frames = ' + frames);
+      window.__p1.ok = true;
+      window.__p1.stage = 'done';
+      document.title = 'P1_DONE';
+    }
+  });
+
+  window.__p1.renderer = renderer;
+}
+
+main().catch((e) => {
+  errBox.textContent = 'ERROR: ' + (e && e.stack ? e.stack : e);
+  window.__p1.stage = 'error';
+  window.__p1.error = String(e);
+  console.error(e);
+});
+</script>
+</body>
+</html>

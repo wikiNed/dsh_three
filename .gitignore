@@ -1,8 +1,21 @@
 node_modules/
 
-# 渲染截图（每次调试的产出，不进版本库；只保留 docs/ 下的最终预览）
+# ---------------------------------------------------------------
+# 渲染截图：每次调试的产出，不进版本库
+# 只保留 docs/ 下的最终预览图
+# ---------------------------------------------------------------
 /*.png
 /*.jpg
+/webgpu/*.png
+/webgpu/*.jpg
+/webgpu/shots/*.png
+/webgpu/taa_a.png
+
+# CDN 缓存的 three 大文件（3.4MB，不提交，本地保留供离线查阅）
+/webgpu/_threewebgpu.js
+/webgpu/_tsl.js
+/_ref/
+/_cdn/
 
 # 调试期的临时产物
 /_check*.mjs
@@ -12,5 +25,12 @@ node_modules/
 /_diag.py
 /_recover.py
 /_rebuild.py
+/webgpu/_chk.mjs
+/webgpu/run.log
+/webgpu/_run_last.txt
+/webgpu/_tsl_exports.txt
+/webgpu/probe_api*.json
+/webgpu/_peek*.py
+/webgpu/_crop.mjs
 
 !docs/

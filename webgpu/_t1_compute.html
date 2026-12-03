@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>T1 · three r187 compute API smoke test</title>
+<style>
+  html,body{margin:0;height:100%;background:#0a0a0b;color:#9fe0a0;font:12px/1.5 monospace}
+  pre{margin:8px}
+</style>
+</head>
+<body>
+<pre id="log"></pre>
+
+<script type="importmap">
+{
+  "imports": {
+    "three/webgpu": "https://unpkg.com/three@0.187.0/build/three.webgpu.js",
+    "three/tsl": "https://unpkg.com/three@0.187.0/build/three.tsl.js"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three/webgpu';
+import { Fn, storage, instanceIndex, uniform, vec3, vec4, float, Loop, If, uvec2 } from 'three/tsl';
+
+const log = [];
+const say = (s) => { log.push(s); document.getElementById('log').textContent = log.join('\n'); };
+window.__result = { ok: false, log };
+window.__done = false;
+
+async function main() {
+  say('revision ' + THREE.REVISION);
+
+  const renderer = new THREE.WebGPURenderer({ antialias: false });
+  renderer.setSize(64, 64);
+  await renderer.init();
+  say('renderer init ok, backend=' + renderer.backend?.constructor?.name + ' isWebGPU=' + !!renderer.backend?.isWebGPUBackend);
+
+  // ---------- T1: 写固定值 ----------
+  const N = 256;
+  const attr = new THREE.StorageBufferAttribute(new Float32Array(N * 4), 4);
+  const buf = storage(attr, 'vec4');
+  const t1 = Fn(() => {
+    buf.element(instanceIndex).assign(vec4(float(instanceIndex), 42.0, 3.5, 1.0));
+  })() .compute(N);
+  const tA = performance.now();
+  await renderer.computeAsync(t1);
+  const cpuTime = performance.now() - tA;
+  const rb = new Float32Array(await renderer.getArrayBufferAsync(attr));
+  say('T1 readback len=' + rb.length + ' [0..7]=' + Array.from(rb.slice(0, 8)).join(','));
+  const ok1 = rb.length === N * 4 && rb[4] === 1 && rb[5] === 42 && rb[6] === 3.5
+    && rb[(N - 1) * 4] === N - 1 && rb[(N - 1) * 4 + 1] === 42;
+  say('T1 ' + (ok1 ? 'PASS' : 'FAIL') + '  (computeAsync+readback ' + cpuTime.toFixed(1) + ' ms)');
+
+  // ---------- T2: 二次 dispatch，读上一轮结果 ----------
+  const attr2 = new THREE.StorageBufferAttribute(new Float32Array(N * 4), 4);
+  const buf2 = storage(attr2, 'vec4');
+  const t2 = Fn(() => {
+    const v = buf.element(instanceIndex).toVar();
+    buf2.element(instanceIndex).assign(vec4(v.x.mul(2.0), v.y.add(1.0), 0.0, 1.0));
+  })().compute(N);
+  await renderer.computeAsync(t2);
+  const rb2 = new Float32Array(await renderer.getArrayBufferAsync(attr2));
+  say('T2 readback [0..3]=' + Array.from(rb2.slice(0, 4)).join(',') + ' [last]=' + rb2[(N - 1) * 4]);
+  const ok2 = rb2[0] === 0 && rb2[1] === 43 && rb2[(N - 1) * 4] === (N - 1) * 2;
+  say('T2 ' + (ok2 ? 'PASS' : 'FAIL') + '  (两轮 dispatch，后轮读前轮)');
+
+  // ---------- T3: uniformArray 传参数 ----------
+  const boxes = [new THREE.Vector4(1, 2, 3, 4), new THREE.Vector4(5, 6, 7, 8), new THREE.Vector4(9, 10, 11, 12)];
+  const uArr = uniform(boxes[0]).array ? null : null; // 先探测普通 uniform
+  const uScalar = uniform(0.25);
+  const t3 = Fn(() => {
+    buf2.element(instanceIndex).assign(vec4(uScalar, 7.0, 8.0, 1.0));
+  })().compute(N);
+  await renderer.computeAsync(t3);
+  const rb3 = new Float32Array(await renderer.getArrayBufferAsync(attr2));
+  say('T3 uniform scalar -> buffer[0..3]=' + Array.from(rb3.slice(0, 4)).join(','));
+  const ok3 = Math.abs(rb3[0] - 0.25) < 1e-6;
+  say('T3 ' + (ok3 ? 'PASS' : 'FAIL'));
+
+  // ---------- T4: uniformArray(vec4 x 8) ----------
+  let ok4 = false, note4 = '';
+  try {
+    const arr = [];
+    for (let i = 0; i < 8; i++) arr.push(new THREE.Vector4(i, i + 0.5, i + 0.25, 1));
+    const uA = THREE.uniformArray ? THREE.uniformArray(arr) : null;
+    say('THREE.uniformArray exists=' + !!THREE.uniformArray);
+    if (uA) {
+      const t4 = Fn(() => {
+        buf2.element(instanceIndex).assign(uA.element(instanceIndex.mod(8)));
+      })().compute(N);
+      await renderer.computeAsync(t4);
+      const rb4 = new Float32Array(await renderer.getArrayBufferAsync(attr2));
+      say('T4 [0..7]=' + Array.from(rb4.slice(0, 8)).join(','));
+      ok4 = rb4[0] === 0 && rb4[4] === 1 && rb4[5] === 1.5 && rb4[6] === 1.25;
+      note4 = 'uniformArray.element() 作为 vec4 读取';
+    }
+  } catch (e) {
+    note4 = 'uniformArray failed: ' + e.message;
+  }
+  say('T4 ' + (ok4 ? 'PASS' : 'FAIL') + ' ' + note4);
+
+  window.__result = {
+    ok: ok1 && ok2 && ok3 && ok4,
+    revision: THREE.REVISION,
+    t1: ok1, t2: ok2, t3: ok3, t4: ok4,
+    cpuMs: cpuTime,
+    log
+  };
+  window.__done = true;
+  document.title = 'T1_DONE';
+}
+
+main().catch((e) => {
+  say('ERROR ' + (e && e.stack ? e.stack : e));
+  window.__result = { ok: false, error: String(e && e.stack ? e.stack : e), log };
+  window.__done = true;
+});
+</script>
+</body>
+</html>

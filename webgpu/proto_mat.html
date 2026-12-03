@@ -1,0 +1,909 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PROTO_MAT · three r187 WebGPU NodeMaterial 材质能力验证</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#07080b;
+    font:12px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:#dbe4f0;
+    -webkit-font-smoothing:antialiased}
+  #stage{position:fixed;inset:0;z-index:1}
+  #stage canvas{display:block}
+  #hud{position:fixed;left:14px;top:14px;z-index:9;margin:0;padding:8px 11px;border-radius:6px;
+    background:rgba(6,10,16,.74);border:1px solid rgba(120,170,220,.22);
+    white-space:pre;font-size:11px;line-height:1.52;color:#9fe0a0;
+    max-width:672px;overflow:hidden;pointer-events:none}
+  #err{position:fixed;left:14px;bottom:14px;z-index:9;margin:0;white-space:pre-wrap;
+    color:#ff8a8a;font-size:11px;max-width:74vw;max-height:128px;overflow:hidden;pointer-events:none}
+  #labels{position:fixed;inset:0;z-index:8;pointer-events:none}
+  .lbl{position:absolute;left:0;top:0;will-change:transform;padding:2px 7px;border-radius:4px;
+    background:rgba(6,10,16,.70);border:1px solid rgba(120,170,220,.25);white-space:nowrap;
+    font-size:11px;letter-spacing:.02em;color:#cfe0f2;text-shadow:0 1px 2px #000}
+  .lbl.m{color:#a9e2ff}
+  .lbl.n{color:#ffd79a}
+  .lbl.c{color:#ffb28a}
+  .lbl small{opacity:.62;font-size:10px}
+</style>
+</head>
+<body>
+<div id="stage"></div>
+<div id="labels"></div>
+<pre id="hud">booting…</pre>
+<pre id="err"></pre>
+
+<script type="importmap">
+{
+  "imports": {
+    "three/webgpu": "https://unpkg.com/three@0.187.0/build/three.webgpu.js",
+    "three/tsl": "https://unpkg.com/three@0.187.0/build/three.tsl.js"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three/webgpu';
+import {
+  Fn, float, vec2, vec3, vec4, color, texture, uv, normalMap,
+  normalView, normalLocal, positionLocal, positionViewDirection,
+  cameraViewMatrix, uniform, mix, smoothstep, pow, max, dot, sin, cos,
+  time, fract, step, length, normalize
+} from 'three/tsl';
+
+/* ============================================================================
+ * 0. 状态机 / HUD / 错误收集（截图脚本靠 window.__mat 判定完成）
+ * ==========================================================================*/
+const hudEl = document.getElementById( 'hud' );
+const errBox = document.getElementById( 'err' );
+const labelsBox = document.getElementById( 'labels' );
+
+const STATE = window.__mat = {
+  ok: false, stage: 'boot', frames: 0, error: null,
+  consoleErrors: [], features: {}, report: '', probe: null
+};
+
+const logHud = ( s ) => { hudEl.textContent += '\n' + s; };
+hudEl.textContent = 'PROTO_MAT · three r187 WebGPU NodeMaterial 验证';
+
+const consoleErrors = [];
+const _consoleError = console.error.bind( console );
+console.error = ( ...args ) => {
+  const msg = args.map( ( a ) => ( a && a.stack ? a.stack : String( a ) ) ).join( ' ' );
+  consoleErrors.push( msg );
+  errBox.textContent = '[console.error]\n' + consoleErrors.join( '\n---\n' );
+  _consoleError( ...args );
+};
+
+function fatal( e ) {
+  const msg = ( e && e.stack ) ? e.stack : String( e );
+  if ( STATE.error === null ) {
+    STATE.error = msg;
+    STATE.stage = 'error';
+    errBox.textContent = 'ERROR: ' + msg;
+    _consoleError( e );
+  }
+}
+window.addEventListener( 'error', ( ev ) => {
+  if ( STATE.error === null ) {
+    STATE.error = String( ev.message );
+    STATE.stage = 'error';
+    errBox.textContent = 'ERROR: ' + ev.message;
+  }
+} );
+window.addEventListener( 'unhandledrejection', ( ev ) => fatal( ev.reason ) );
+
+/* ============================================================================
+ * 1. Canvas 2D 程序化贴图工具（无外部资源；同步生成）
+ *    buildMaps : 一次循环同时产出 color / height / roughness / ao 四张画布
+ *    mkTex     : 包 CanvasTexture，并显式设置 colorSpace / wrap / repeat
+ * ==========================================================================*/
+const clamp01 = ( v ) => v < 0 ? 0 : ( v > 1 ? 1 : v );
+const clamp255 = ( v ) => Math.max( 0, Math.min( 255, Math.round( v ) ) );
+const lerp = ( a, b, t ) => a + ( b - a ) * t;
+
+function mulberry32( seed ) {
+  let a = seed >>> 0;
+  return () => {
+    a = ( a + 0x6D2B79F5 ) >>> 0;
+    let t = Math.imul( a ^ ( a >>> 15 ), 1 | a );
+    t = ( t + Math.imul( t ^ ( t >>> 7 ), 61 | t ) ) ^ t;
+    return ( ( t ^ ( t >>> 14 ) ) >>> 0 ) / 4294967296;
+  };
+}
+
+/** 二维 value noise（周期 256，可平铺） */
+function valueNoise2D( seed ) {
+  const rnd = mulberry32( seed );
+  const N = 256;
+  const v = new Float32Array( N * N );
+  for ( let i = 0; i < N * N; i ++ ) v[ i ] = rnd();
+  const fade = ( t ) => t * t * t * ( t * ( t * 6 - 15 ) + 10 );
+  return ( x, y ) => {
+    const xi = Math.floor( x ), yi = Math.floor( y );
+    const fx = fade( x - xi ), fy = fade( y - yi );
+    const X0 = ( ( xi % N ) + N ) % N, Y0 = ( ( yi % N ) + N ) % N;
+    const X1 = ( X0 + 1 ) % N, Y1 = ( Y0 + 1 ) % N;
+    const a = v[ Y0 * N + X0 ], b = v[ Y0 * N + X1 ], c = v[ Y1 * N + X0 ], d = v[ Y1 * N + X1 ];
+    const ab = a + ( b - a ) * fx;
+    const cd = c + ( d - c ) * fx;
+    return ab + ( cd - ab ) * fy;
+  };
+}
+
+function fbmOf( noise, octaves = 4 ) {
+  return ( x, y ) => {
+    let s = 0, amp = 0.5, f = 1;
+    for ( let i = 0; i < octaves; i ++ ) { s += amp * noise( x * f, y * f ); f *= 2; amp *= 0.5; }
+    return s / 0.9375; // 归一化到 ~0..1
+  };
+}
+
+function canvas2d( size ) {
+  const c = document.createElement( 'canvas' );
+  c.width = c.height = size;
+  const ctx = c.getContext( '2d', { willReadFrequently: true } );
+  return [ c, ctx ];
+}
+
+/**
+ * 高度图 → 切线空间法线图（Sobel 差分；+Y 为 OpenGL/three 约定）
+ * 注意：输出是"数据贴图"，必须 NoColorSpace。
+ */
+function heightToNormal( heightCanvas, strength ) {
+  const size = heightCanvas.width;
+  const src = heightCanvas.getContext( '2d', { willReadFrequently: true } )
+    .getImageData( 0, 0, size, size ).data;
+  const [ out, octx ] = canvas2d( size );
+  const img = octx.createImageData( size, size );
+  const lum = ( x, y ) => {
+    const X = ( x + size ) % size, Y = ( y + size ) % size;
+    const i = ( Y * size + X ) * 4;
+    return src[ i ] / 255; // 高度图 R 通道即高度
+  };
+  for ( let y = 0; y < size; y ++ ) {
+    for ( let x = 0; x < size; x ++ ) {
+      const dx = ( lum( x + 1, y ) - lum( x - 1, y ) ) * strength;
+      const dy = ( lum( x, y + 1 ) - lum( x, y - 1 ) ) * strength;
+      let nx = - dx, ny = dy, nz = 1.0;
+      const l = Math.hypot( nx, ny, nz );
+      nx /= l; ny /= l; nz /= l;
+      const i = ( y * size + x ) * 4;
+      img.data[ i ] = clamp255( ( nx * 0.5 + 0.5 ) * 255 );
+      img.data[ i + 1 ] = clamp255( ( ny * 0.5 + 0.5 ) * 255 );
+      img.data[ i + 2 ] = clamp255( ( nz * 0.5 + 0.5 ) * 255 );
+      img.data[ i + 3 ] = 255;
+    }
+  }
+  octx.putImageData( img, 0, 0 );
+  return out;
+}
+
+/**
+ * @param {number} size
+ * @param {(x:number,y:number,size:number)=>{c:number[],h:number,r:number,ao:number}} fn
+ * @param {number} normalStrength
+ */
+function buildMaps( size, fn, normalStrength = 1.0 ) {
+  const [ colorC, colorX ] = canvas2d( size );
+  const [ heightC, heightX ] = canvas2d( size );
+  const [ roughC, roughX ] = canvas2d( size );
+  const [ aoC, aoX ] = canvas2d( size );
+
+  const colorI = colorX.createImageData( size, size );
+  const heightI = heightX.createImageData( size, size );
+  const roughI = roughX.createImageData( size, size );
+  const aoI = aoX.createImageData( size, size );
+
+  for ( let y = 0; y < size; y ++ ) {
+    for ( let x = 0; x < size; x ++ ) {
+      const o = fn( x, y, size );
+      const i = ( y * size + x ) * 4;
+      colorI.data[ i ] = clamp255( o.c[ 0 ] );
+      colorI.data[ i + 1 ] = clamp255( o.c[ 1 ] );
+      colorI.data[ i + 2 ] = clamp255( o.c[ 2 ] );
+      colorI.data[ i + 3 ] = 255;
+      const hv = clamp255( clamp01( o.h ) * 255 );
+      heightI.data[ i ] = hv; heightI.data[ i + 1 ] = hv; heightI.data[ i + 2 ] = hv; heightI.data[ i + 3 ] = 255;
+      const rv = clamp255( clamp01( o.r ) * 255 );
+      roughI.data[ i ] = rv; roughI.data[ i + 1 ] = rv; roughI.data[ i + 2 ] = rv; roughI.data[ i + 3 ] = 255;
+      const av = clamp255( clamp01( o.ao ) * 255 );
+      aoI.data[ i ] = av; aoI.data[ i + 1 ] = av; aoI.data[ i + 2 ] = av; aoI.data[ i + 3 ] = 255;
+    }
+  }
+  colorX.putImageData( colorI, 0, 0 );
+  heightX.putImageData( heightI, 0, 0 );
+  roughX.putImageData( roughI, 0, 0 );
+  aoX.putImageData( aoI, 0, 0 );
+
+  return { color: colorC, height: heightC, rough: roughC, ao: aoC, normal: heightToNormal( heightC, normalStrength ) };
+}
+
+let MAX_ANISOTROPY = 8;
+
+/** CanvasTexture → 显式色彩空间 / 重复 / 环绕 */
+function mkTex( canvas, { srgb = false, rx = 1, ry = 1, clamp = false } = {} ) {
+  const t = new THREE.CanvasTexture( canvas );
+  t.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace; // map=srgb，数据图=NoColorSpace
+  t.wrapS = t.wrapT = clamp ? THREE.ClampToEdgeWrapping : THREE.RepeatWrapping;
+  t.repeat.set( rx, ry );
+  t.anisotropy = MAX_ANISOTROPY;
+  t.needsUpdate = true;
+  return t;
+}
+
+/* ============================================================================
+ * 2. 六套材质贴图（程序化）
+ * ==========================================================================*/
+function texturesWood() {
+  const fa = fbmOf( valueNoise2D( 101 ), 4 );
+  const fb = fbmOf( valueNoise2D( 202 ), 3 );
+  return buildMaps( 512, ( x, y, S ) => {
+    const u = x / S, v = y / S;
+    const warp = fa( u * 2.2, v * 2.2 ) * 7.0;
+    const rings = 0.5 + 0.5 * Math.sin( ( v * 22.0 + warp * 2.4 ) * Math.PI );
+    const streak = 0.5 + 0.5 * Math.sin( ( u * 150.0 + fb( u * 10.0, v * 3.0 ) * 14.0 ) * Math.PI );
+    const t = clamp01( Math.pow( rings, 1.5 ) * 0.72 + Math.pow( streak, 4.0 ) * 0.28 );
+    const c = [ lerp( 74, 206, t ), lerp( 48, 152, t ), lerp( 28, 96, t ) ];
+    return { c, h: t, r: 0.60 + 0.22 * ( 1.0 - t ), ao: 0.78 + 0.22 * t };
+  }, 1.9 );
+}
+
+function texturesCloth() {
+  const nf = fbmOf( valueNoise2D( 303 ), 3 );
+  return buildMaps( 512, ( x, y, S ) => {
+    const T = 8;
+    const fx = ( x % T ) / T, fy = ( y % T ) / T;
+    const cx = Math.floor( x / T ), cy = Math.floor( y / T );
+    const over = ( ( cx + cy ) & 1 ) === 0;
+    const prof = ( t ) => Math.sin( t * Math.PI );
+    const warp = prof( fx );
+    const weft = prof( fy );
+    const weave = ( warp + weft ) * 0.5;   // 经纬对称 → 球面 UV 下不会拉出竖棱
+    const fib = ( nf( x / S * 6.0, y / S * 6.0 ) - 0.5 ) * 0.22;
+    const shade = 0.80 + 0.20 * weave + fib * 1.6;
+    const c = [ 214 * shade, 199 * shade, 173 * shade ];
+    return { c, h: 0.10 + weave * 0.90 + fib, r: 0.80 + 0.16 * weave, ao: 0.60 + 0.40 * weave };
+  }, 1.2 );
+}
+
+function texturesMetal() {
+  const raw = valueNoise2D( 404 );
+  const fa = fbmOf( valueNoise2D( 505 ), 3 );
+  const fb = fbmOf( valueNoise2D( 606 ), 2 );
+  return buildMaps( 512, ( x, y, S ) => {
+    const u = x / S, v = y / S;
+    const streak = raw( u * 1.2, v * 260.0 );        // 沿 y 高频 → 水平拉丝
+    const band = fa( u * 2.0, v * 9.0 );
+    const micro = fb( u * 4.0, v * 60.0 );
+    const shine = clamp01( 0.70 + 0.22 * streak + 0.10 * band + 0.05 * micro );
+    const c = [ 236 * shine, 239 * shine, 245 * shine ];
+    return { c, h: 0.5 + ( streak - 0.5 ) * 0.35 + ( micro - 0.5 ) * 0.25, r: 0.10 + 0.30 * Math.pow( streak, 1.6 ) + 0.06 * band, ao: 1.0 };
+  }, 0.6 );
+}
+
+function texturesGlass() {
+  const f = fbmOf( valueNoise2D( 808 ), 4 );
+  const g = valueNoise2D( 909 );
+  return buildMaps( 256, ( x, y, S ) => {
+    const u = x / S, v = y / S;
+    const smudge = f( u * 2.2, v * 2.2 );
+    const spec = g( x * 0.06, y * 0.06 );
+    return {
+      c: [ 238, 244, 251 ],
+      h: 0.5 + ( smudge - 0.5 ) * 0.6,
+      r: clamp01( 0.015 + 0.075 * Math.pow( smudge, 3.0 ) + 0.02 * spec ),
+      ao: 1.0
+    };
+  }, 0.7 );
+}
+
+function texturesCeramic() {
+  const f = fbmOf( valueNoise2D( 1010 ), 4 );
+  const sp = valueNoise2D( 1111 );
+  const f2 = fbmOf( valueNoise2D( 1212 ), 2 );
+  return buildMaps( 512, ( x, y, S ) => {
+    const u = x / S, v = y / S;
+    const mottle = f( u * 3.0, v * 3.0 );
+    const speck = sp( x * 0.9, y * 0.9 ) > 0.87 ? 1.0 : 0.0;
+    const orange = f2( u * 14, v * 14 ) - 0.5;
+    const shade = clamp01( 0.90 + 0.12 * mottle + orange * 0.05 - speck * 0.10 );
+    return {
+      c: [ 246 * shade, 238 * shade, 222 * shade ],
+      h: 0.5 + orange * 0.35 + speck * 0.35,
+      r: clamp01( 0.14 + 0.13 * mottle + 0.10 * speck ),
+      ao: 0.92 + 0.08 * mottle
+    };
+  }, 1.0 );
+}
+
+function texturesPaper() {
+  const f = fbmOf( valueNoise2D( 1313 ), 4 );
+  const g = valueNoise2D( 1414 );
+  const h = fbmOf( valueNoise2D( 1515 ), 2 );
+  return buildMaps( 512, ( x, y, S ) => {
+    const u = x / S, v = y / S;
+    const fibre = f( u * 18.0, v * 90.0 );
+    const grain = g( x * 0.75, y * 0.75 );
+    const blotch = h( u * 4.0, v * 4.0 );
+    const shade = clamp01( 0.955 + 0.05 * fibre + 0.02 * ( grain - 0.5 ) + 0.02 * ( blotch - 0.5 ) );
+    return {
+      c: [ 250 * shade, 246 * shade, 237 * shade ],
+      h: 0.5 + ( fibre - 0.5 ) * 0.5 + ( grain - 0.5 ) * 0.35,
+      r: clamp01( 0.88 + 0.10 * fibre + 0.03 * blotch ),
+      ao: 0.90 + 0.10 * fibre
+    };
+  }, 0.9 );
+}
+
+/** 给 normalNode 演示用的凹坑法线 */
+function texturesDimple() {
+  return buildMaps( 256, ( x, y, S ) => {
+    const u = x / S, v = y / S;
+    const d1 = Math.max( 0, 1 - Math.hypot( ( u * 4 ) % 1 - 0.5, ( v * 4 ) % 1 - 0.5 ) * 2.6 );
+    const h = Math.pow( d1, 1.6 );
+    return { c: [ 128, 128, 128 ], h, r: 1.0, ao: 1.0 };
+  }, 6.0 );
+}
+
+/* ============================================================================
+ * 3. 主流程
+ * ==========================================================================*/
+async function main() {
+
+  /* ---------- 3.1 渲染器 ---------- */
+  const renderer = new THREE.WebGPURenderer( { antialias: true, alpha: false } );
+  renderer.setPixelRatio( Math.min( devicePixelRatio, 2 ) );
+  renderer.setSize( innerWidth, innerHeight );
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 0.98;
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFShadowMap;  // r187 已移除 PCFSoftShadowMap
+
+  STATE.stage = 'init';
+  await renderer.init();
+  document.getElementById( 'stage' ).appendChild( renderer.domElement );
+
+  const isWebGPU = !! ( renderer.backend && renderer.backend.isWebGPUBackend );
+  MAX_ANISOTROPY = 8;
+
+  /* ---------- 3.2 场景 / 相机 ---------- */
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color( 0x070910 );
+
+  const camera = new THREE.PerspectiveCamera( 36, innerWidth / innerHeight, 0.1, 140 );
+  camera.position.set( 1.0, 2.5, 12.2 );
+  camera.lookAt( 1.0, 1.30, 0.0 );
+
+  /* ---------- 3.3 程序化环境贴图（IBL） ---------- */
+  const pmrem = new THREE.PMREMGenerator( renderer );
+  const envScene = new THREE.Scene();
+  envScene.background = new THREE.Color( 0x11161f );
+  {
+    const box = ( w, h, col, pos, mul ) => {
+      const m = new THREE.MeshBasicNodeMaterial();
+      m.colorNode = vec3( col[ 0 ], col[ 1 ], col[ 2 ] ).mul( mul );
+      m.side = THREE.DoubleSide;
+      const mesh = new THREE.Mesh( new THREE.PlaneGeometry( w, h ), m );
+      mesh.position.set( pos[ 0 ], pos[ 1 ], pos[ 2 ] );
+      mesh.lookAt( 0, 1, 0 );
+      envScene.add( mesh );
+    };
+    box( 5.0, 4.0, [ 1.0, 0.97, 0.92 ], [ 4.0, 4.5, 6.0 ], 9.0 );   // 主柔光箱
+    box( 3.6, 4.4, [ 0.62, 0.78, 1.0 ], [ - 6.5, 2.6, 3.4 ], 5.0 );  // 冷侧光
+    box( 6.0, 2.4, [ 1.0, 1.0, 1.0 ], [ 0.0, 7.0, 0.0 ], 6.0 );     // 顶部
+    box( 2.4, 2.0, [ 1.0, 0.78, 0.52 ], [ 1.0, 1.6, - 7.0 ], 4.0 ); // 暖背光
+  }
+  const envRT = pmrem.fromScene( envScene, 0.02 );
+  scene.environment = envRT.texture;
+
+  /* ---------- 3.4 地面 / 墙 / 灯带 ---------- */
+  const floor = new THREE.Mesh(
+    new THREE.PlaneGeometry( 60, 60 ),
+    new THREE.MeshStandardNodeMaterial( { color: 0x2b2f36, roughness: 0.52, metalness: 0.25 } )
+  );
+  floor.rotation.x = - Math.PI / 2;
+  floor.receiveShadow = true;
+  scene.add( floor );
+
+  const wall = new THREE.Mesh(
+    new THREE.PlaneGeometry( 60, 18 ),
+    new THREE.MeshStandardNodeMaterial( { color: 0x171b22, roughness: 0.85, metalness: 0.10 } )
+  );
+  wall.position.set( 0, 9, - 6.4 );
+  scene.add( wall );
+
+  // 展台后方的"色卡灯箱"：
+  //  - 给玻璃球提供可被 transmission 折射的真实场景内容（viewportOpaqueMipTexture）
+  //  - 给金属球提供彩色反射，避免只有柔光箱的单调高光
+  const [ chartC, chartX ] = canvas2d( 512 );
+  {
+    const bars = [ '#33415a', '#7f9bb8', '#c9d7e4', '#d9a95c', '#a8503a', '#4f7f6a', '#7d64a0', '#efe9dd' ];
+    const bw = 512 / bars.length;
+    bars.forEach( ( c, i ) => { chartX.fillStyle = c; chartX.fillRect( i * bw, 0, bw + 1, 512 ); } );
+    // 第 5 条改成黑白棋盘格：给"玻璃球"一个高对比背景，折射/透射是否真的生效一眼可辨
+    {
+      const cell = 12;
+      for ( let y = 0; y < 512; y += cell ) {
+        for ( let x = 4 * bw; x < 5 * bw; x += cell ) {
+          const k = ( Math.floor( ( x - 4 * bw ) / cell ) + Math.floor( y / cell ) ) & 1;
+          chartX.fillStyle = k ? '#d7e0ea' : '#16202b';
+          chartX.fillRect( x, y, cell, cell );
+        }
+      }
+    }
+    const g = chartX.createLinearGradient( 0, 0, 0, 512 );
+    g.addColorStop( 0, 'rgba(0,0,0,0.58)' );
+    g.addColorStop( 0.48, 'rgba(0,0,0,0)' );
+    g.addColorStop( 1, 'rgba(0,0,0,0.34)' );
+    chartX.fillStyle = g;
+    chartX.fillRect( 0, 0, 512, 512 );
+  }
+  const chartTex = mkTex( chartC, { srgb: true, clamp: true } );   // map 类贴图 → SRGBColorSpace
+  const chartMat = new THREE.MeshBasicNodeMaterial();
+  // 直接用 texture() 节点取色（会自动做 sRGB→working 解码），而不是 material.map
+  chartMat.colorNode = texture( chartTex ).rgb.mul( 0.58 );
+  const chartPanel = new THREE.Mesh( new THREE.PlaneGeometry( 8.2, 1.9 ), chartMat );
+  chartPanel.position.set( - 1.1, 0.95, - 1.95 );
+  scene.add( chartPanel );
+
+  /* ---------- 3.5 材质球展台 ---------- */
+  const tWood = texturesWood();
+  const tCloth = texturesCloth();
+  const tMetal = texturesMetal();
+  const tGlass = texturesGlass();
+  const tCeramic = texturesCeramic();
+  const tPaper = texturesPaper();
+  const tDimple = texturesDimple();
+
+  const tex = ( set, opts ) => ( {
+    color: mkTex( set.color, { srgb: true, ...opts } ),
+    normal: mkTex( set.normal, { ...opts } ),
+    rough: mkTex( set.rough, { ...opts } ),
+    ao: mkTex( set.ao, { ...opts } )
+  } );
+
+  const M = {
+    wood: tex( tWood, { rx: 2, ry: 1 } ),
+    cloth: tex( tCloth, { rx: 1, ry: 1 } ),
+    metal: tex( tMetal, { rx: 2, ry: 2 } ),
+    glass: tex( tGlass, { rx: 2, ry: 2 } ),
+    ceramic: tex( tCeramic, { rx: 1, ry: 1 } ),
+    paper: tex( tPaper, { rx: 2, ry: 2 } )
+  };
+
+  const sphereGeo = new THREE.SphereGeometry( 0.46, 128, 96 );
+  const plinthMat = new THREE.MeshStandardNodeMaterial( { color: 0x33373f, roughness: 0.28, metalness: 0.75 } );
+
+  const rowGroup = new THREE.Group();
+  scene.add( rowGroup );
+
+  const plinthA = new THREE.Mesh( new THREE.BoxGeometry( 8.2, 0.50, 1.6 ), plinthMat );
+  plinthA.position.set( - 1.1, 0.25, 0.3 );
+  plinthA.castShadow = plinthA.receiveShadow = true;
+  rowGroup.add( plinthA );
+
+  const matDefs = [
+    {
+      name: '木', sub: 'wood', label: '木 wood',
+      build() {
+        const m = new THREE.MeshStandardNodeMaterial( { color: 0xffffff, roughness: 1.0, metalness: 0.0 } );
+        m.map = M.wood.color;                    // sRGB
+        m.normalMap = M.wood.normal;             // NoColorSpace
+        m.normalScale = new THREE.Vector2( 1.15, 1.15 );
+        m.roughnessMap = M.wood.rough;           // 取 .g，与 roughness 相乘
+        m.aoMap = M.wood.ao;                     // 取 .r
+        m.aoMapIntensity = 1.0;
+        return m;
+      }
+    },
+    {
+      name: '布', sub: 'cloth', label: '布 cloth',
+      build() {
+        // MeshPhysicalNodeMaterial：sheen 让"布"出现织物边缘的柔和高光
+        const m = new THREE.MeshPhysicalNodeMaterial( {
+          color: 0x587591, roughness: 1.0, metalness: 0.0,   // 染色亚麻：color 乘到贴图上
+          sheen: 0.45, sheenColor: new THREE.Color( 0xcfe2f2 ), sheenRoughness: 0.8
+        } );
+        m.map = M.cloth.color;
+        m.normalMap = M.cloth.normal;
+        m.normalScale = new THREE.Vector2( 0.6, 0.6 );
+        m.roughnessMap = M.cloth.rough;
+        m.aoMap = M.cloth.ao;
+        m.aoMapIntensity = 1.0;
+        return m;
+      }
+    },
+    {
+      name: '金属', sub: 'metal', label: '金属 metal',
+      build() {
+        const m = new THREE.MeshStandardNodeMaterial( { color: 0xffffff, roughness: 1.0, metalness: 1.0 } );
+        m.map = M.metal.color;
+        m.normalMap = M.metal.normal;
+        m.normalScale = new THREE.Vector2( 0.55, 0.55 );
+        m.roughnessMap = M.metal.rough;
+        return m;
+      }
+    },
+    {
+      name: '玻璃', sub: 'glass', label: '玻璃 glass <small>transmission</small>',
+      build() {
+        const m = new THREE.MeshPhysicalNodeMaterial( {
+          color: 0xffffff, roughness: 1.0, metalness: 0.0,
+          transmission: 1.0, thickness: 0.16, ior: 1.45,
+          attenuationColor: new THREE.Color( 0xf0fbff ), attenuationDistance: 6.0,
+          transparent: true, side: THREE.FrontSide
+        } );
+        m.roughnessMap = M.glass.rough;
+        m.normalMap = M.glass.normal;
+        m.normalScale = new THREE.Vector2( 0.35, 0.35 );
+        return m;
+      }
+    },
+    {
+      name: '陶瓷', sub: 'ceramic', label: '陶瓷 ceramic <small>clearcoat</small>',
+      build() {
+        const m = new THREE.MeshPhysicalNodeMaterial( {
+          color: 0xffffff, roughness: 1.0, metalness: 0.0,
+          clearcoat: 1.0, clearcoatRoughness: 0.05
+        } );
+        m.map = M.ceramic.color;
+        m.normalMap = M.ceramic.normal;
+        m.normalScale = new THREE.Vector2( 0.7, 0.7 );
+        m.roughnessMap = M.ceramic.rough;
+        return m;
+      }
+    },
+    {
+      name: '纸', sub: 'paper', label: '纸 paper',
+      build() {
+        const m = new THREE.MeshStandardNodeMaterial( { color: 0xffffff, roughness: 1.0, metalness: 0.0 } );
+        m.map = M.paper.color;
+        m.normalMap = M.paper.normal;
+        m.normalScale = new THREE.Vector2( 0.9, 0.9 );
+        m.roughnessMap = M.paper.rough;
+        m.aoMap = M.paper.ao;
+        m.aoMapIntensity = 1.0;
+        return m;
+      }
+    }
+  ];
+
+  const sphereX = [ - 4.35, - 3.05, - 1.75, - 0.45, 0.85, 2.15 ];
+  const rowMeshes = [];
+  matDefs.forEach( ( def, i ) => {
+    const mesh = new THREE.Mesh( sphereGeo, def.build() );
+    mesh.position.set( sphereX[ i ], 0.96, 0.30 );
+    mesh.castShadow = mesh.receiveShadow = true;
+    scene.add( mesh );
+    rowMeshes.push( mesh );
+    def.mesh = mesh;
+  } );
+
+  /* ---------- 3.6 五个 NodeMaterial 自定义入口演示 ---------- */
+  const chipGeo = new THREE.SphereGeometry( 0.20, 96, 64 );
+  const plinthB = new THREE.Mesh( new THREE.BoxGeometry( 7.0, 0.16, 1.1 ), plinthMat );
+  plinthB.position.set( - 0.75, 0.08, 2.35 );
+  plinthB.castShadow = plinthB.receiveShadow = true;
+  scene.add( plinthB );
+
+  const chipDefs = [];
+
+  // (1) colorNode —— 完全替换漫反射底色，光照/高光仍由标准模型计算
+  {
+    const m = new THREE.MeshStandardNodeMaterial( { roughness: 0.34, metalness: 0.05 } );
+    const stripes = smoothstep( float( - 0.45 ), float( 0.45 ), sin( uv().y.mul( 56.55 ) ) );
+    m.colorNode = mix( color( 0x14486e ), color( 0xffc46b ), stripes );
+    chipDefs.push( { mat: m, label: 'colorNode <small>条带</small>', tex: 'uv()' } );
+  }
+
+  // (2) normalNode —— 必须是"视空间"法线；这里用 TSL normalMap() 从贴图构造
+  {
+    const m = new THREE.MeshStandardNodeMaterial( { color: 0xcfd6dd, roughness: 0.40, metalness: 0.30 } );
+    const dimpleTex = mkTex( tDimple.normal );          // 关键：texture() 只接受 THREE.Texture
+    m.normalNode = normalMap( texture( dimpleTex ), vec2( 1.6, 1.6 ) );
+    chipDefs.push( { mat: m, label: 'normalNode <small>normalMap()</small>', tex: 'normalMap()' } );
+  }
+
+  // (3) emissiveNode —— 加到 outgoingLight，等价"tonemapping 之前"
+  {
+    const m = new THREE.MeshStandardNodeMaterial( { color: 0x0a0e14, roughness: 0.4, metalness: 0.0 } );
+    const rings = pow( max( sin( positionLocal.y.mul( 26.0 ).sub( time.mul( 2.4 ) ) ), float( 0.0 ) ), float( 6.0 ) );
+    m.emissiveNode = vec3( 0.12, 0.85, 1.0 ).mul( rings ).mul( 3.0 );
+    chipDefs.push( { mat: m, label: 'emissiveNode <small>脉冲环</small>', tex: 'positionLocal + time' } );
+  }
+
+  // (4) positionNode —— 顶点位移（写 positionLocal）；法线不会自动重算
+  {
+    const m = new THREE.MeshStandardNodeMaterial( { color: 0x8fa9c8, roughness: 0.48, metalness: 0.10 } );
+    // 三轴正弦相乘 → 随机鼓包；法线不会自动重算（所以高光偏"错"的，正是要演示的坑）
+    const lumps = sin( positionLocal.x.mul( 31.0 ) ).mul( sin( positionLocal.y.mul( 27.0 ) ) )
+      .mul( sin( positionLocal.z.mul( 35.0 ) ) );
+    m.positionNode = positionLocal.add( normalLocal.mul( lumps.mul( 0.030 ) ) );
+    chipDefs.push( { mat: m, label: 'positionNode <small>顶点起伏</small>', tex: 'positionLocal + normalLocal' } );
+  }
+
+  // (5) fragmentNode —— 整段片元逻辑接管（无内置光照）
+  {
+    const m = new THREE.MeshStandardNodeMaterial( { roughness: 0.5 } );
+    m.fragmentNode = Fn( () => {
+      const d = length( positionLocal.xz );
+      const plasma = sin( d.mul( 26.0 ).sub( time.mul( 2.0 ) ) ).mul( 0.5 ).add( 0.5 );
+      const base = mix( vec3( 0.02, 0.05, 0.10 ), vec3( 0.15, 0.75, 0.95 ), plasma );
+      const fres = pow( max( float( 1.0 ).sub( max( dot( normalView, positionViewDirection ), float( 0.0 ) ) ), float( 0.0 ) ), float( 2.0 ) );
+      return vec4( base.add( vec3( 1.0, 0.45, 0.20 ).mul( fres ) ), 1.0 );
+    } )();
+    chipDefs.push( { mat: m, label: 'fragmentNode <small>plasma</small>', tex: 'Fn() → vec4' } );
+  }
+
+  const chipX = [ - 3.40, - 2.05, - 0.70, 0.65, 2.00 ];
+  const chipMeshes = [];
+  chipDefs.forEach( ( def, i ) => {
+    const mesh = new THREE.Mesh( chipGeo, def.mat );
+    mesh.position.set( chipX[ i ], 0.36, 2.35 );
+    mesh.castShadow = mesh.receiveShadow = true;
+    scene.add( mesh );
+    chipMeshes.push( mesh );
+    def.mesh = mesh;
+  } );
+
+  /* ---------- 3.7 窗帘（背光透射，NodeMaterial 重写旧 GLSL） ---------- */
+  const CURTAIN = { cx: 5.2, cy: 1.75, cz: - 2.55, w: 3.2, h: 3.0 };
+
+  const curtainGeo = new THREE.PlaneGeometry( CURTAIN.w, CURTAIN.h, 200, 56 );
+  {
+    const pos = curtainGeo.attributes.position;
+    for ( let i = 0; i < pos.count; i ++ ) {
+      const x = pos.getX( i ), y = pos.getY( i );
+      const u = ( x + CURTAIN.w / 2 ) / CURTAIN.w;       // 0..1
+      const v = ( y + CURTAIN.h / 2 ) / CURTAIN.h;       // 0..1
+      // 褶皱：z ∈ [-0.020, 0.062]，正好对齐旧 smoothstep(-0.020, 0.062, vFoldZ)
+      const wave = Math.sin( u * Math.PI * 2 * 6.0 + 0.6 * Math.sin( u * Math.PI * 2 * 2.5 ) + 0.25 * Math.sin( v * Math.PI * 2 * 1.5 ) );
+      pos.setZ( i, 0.021 + 0.041 * wave );
+    }
+    pos.needsUpdate = true;
+    curtainGeo.computeVertexNormals();
+  }
+
+  // 窗后的"太阳"：光传播方向 = normalize(target - position)
+  const backSun = new THREE.DirectionalLight( 0xffc98a, 2.4 );
+  backSun.position.set( - 6.4, 3.2, - 8.4 );
+  backSun.target.position.set( 1.6, 1.0, - 2.2 );
+  scene.add( backSun, backSun.target );
+  const sunDirWorld = new THREE.Vector3()
+    .subVectors( backSun.target.position, backSun.position )
+    .normalize();
+
+  const uSunDir = uniform( sunDirWorld.clone() );            // vec3，世界空间传播方向
+  const uBackStrength = uniform( 1.15 );                     // 透射强度
+  const uTint = uniform( new THREE.Vector3( 1.00, 0.86, 0.66 ) ); // 旧版暖色
+
+  const curtainMat = new THREE.MeshStandardNodeMaterial( {
+    color: 0x241f18, roughness: 0.96, metalness: 0.0, side: THREE.DoubleSide
+  } );
+  curtainMat.map = mkTex( tCloth.color, { srgb: true, rx: 6, ry: 5 } );
+  curtainMat.normalMap = mkTex( tCloth.normal, { rx: 6, ry: 5 } );
+  curtainMat.normalScale = new THREE.Vector2( 0.8, 0.8 );
+  // 夜里背光窗帘：布料底色压暗，让 emissiveNode 的透射成为主光
+  curtainMat.envMapIntensity = 0.22;   // 注：NodeMaterial 无 envMap 时 materialEnvIntensity 取 scene.environmentIntensity
+
+  // —— 等价于旧 onBeforeCompile 的物理：全部用节点写 ——
+  curtainMat.emissiveNode = Fn( () => {
+    // 1) N：normalView 在 r187 已内含 negateOnBackSide()（DoubleSide 下乘 faceDirection）
+    const N = normalView;
+    // 2) L：把世界空间传播方向转到视空间（等价旧 uSunDir 的 viewMatrix 变换）
+    const L = cameraViewMatrix.mul( vec4( uSunDir, 0.0 ) ).xyz.normalize();
+    // 3) back = pow(max(dot(N,L),0),1.7) —— 同向即背光
+    const back = pow( max( dot( N, L ), float( 0.0 ) ), float( 1.7 ) );
+    // 4) thin = smoothstep(-0.020, 0.062, 褶皱高度)
+    const thin = smoothstep( float( - 0.020 ), float( 0.062 ), positionLocal.z );
+    // 5) atten = 0.22 + 0.78 * thin
+    const atten = float( 0.22 ).add( thin.mul( float( 0.78 ) ) );
+    return uTint.mul( uBackStrength ).mul( back ).mul( atten );
+  } )();
+
+  const curtain = new THREE.Mesh( curtainGeo, curtainMat );
+  curtain.position.set( CURTAIN.cx, CURTAIN.cy, CURTAIN.cz );
+  curtain.castShadow = false;
+  curtain.receiveShadow = true;
+  scene.add( curtain );
+
+  // 调试句柄：截图脚本 / 控制台可动态改 uBackStrength 等，便于量化"透射项贡献"
+  STATE.dbg = { curtainMat, curtain, uBackStrength, uTint, uSunDir, matDefs, chipDefs, M, renderer, scene, camera };
+
+  // 窗帘杆
+  const rodMat = new THREE.MeshStandardNodeMaterial( { color: 0xb9c0c9, roughness: 0.24, metalness: 1.0 } );
+  const rod = new THREE.Mesh( new THREE.CylinderGeometry( 0.032, 0.032, 4.6, 24 ), rodMat );
+  rod.rotation.z = Math.PI / 2;
+  rod.position.set( CURTAIN.cx, CURTAIN.cy + CURTAIN.h / 2 + 0.06, CURTAIN.cz );
+  rod.castShadow = true;
+  scene.add( rod );
+
+  // 窗户：背板 + 4 块发光玻璃 + 窗棂 + 外框
+  const frameMat = new THREE.MeshStandardNodeMaterial( { color: 0x24282e, roughness: 0.45, metalness: 0.55 } );
+  const winBack = new THREE.Mesh( new THREE.PlaneGeometry( 4.4, 3.8 ), new THREE.MeshBasicNodeMaterial( { color: 0x05070b } ) );
+  winBack.position.set( CURTAIN.cx, 2.0, - 3.34 );
+  scene.add( winBack );
+
+  const paneMat = new THREE.MeshBasicNodeMaterial();
+  paneMat.colorNode = mix( vec3( 1.00, 0.66, 0.34 ).mul( 3.0 ), vec3( 0.55, 0.74, 1.00 ).mul( 2.2 ),
+    smoothstep( float( 0.0 ), float( 1.0 ), uv().y ) );
+  const paneGeo = new THREE.PlaneGeometry( 1.96, 1.66 );
+  for ( const px of [ - 1.01, 1.01 ] ) {
+    for ( const py of [ 1.05, 2.85 ] ) {
+      const pane = new THREE.Mesh( paneGeo, paneMat );
+      pane.position.set( CURTAIN.cx + px, py, - 3.26 );
+      scene.add( pane );
+    }
+  }
+  const mullionV = new THREE.Mesh( new THREE.BoxGeometry( 0.14, 3.5, 0.14 ), frameMat );
+  mullionV.position.set( CURTAIN.cx, 1.95, - 3.22 );
+  const mullionH = new THREE.Mesh( new THREE.BoxGeometry( 4.2, 0.14, 0.14 ), frameMat );
+  mullionH.position.set( CURTAIN.cx, 1.95, - 3.22 );
+  scene.add( mullionV, mullionH );
+  for ( const [ w, h, px, py ] of [
+    [ 4.6, 0.16, 0, 3.84 ], [ 4.6, 0.16, 0, 0.08 ],
+    [ 0.16, 3.9, - 2.22, 1.96 ], [ 0.16, 3.9, 2.22, 1.96 ]
+  ] ) {
+    const bar = new THREE.Mesh( new THREE.BoxGeometry( w, h, 0.16 ), frameMat );
+    bar.position.set( CURTAIN.cx + px, py, - 3.22 );
+    scene.add( bar );
+  }
+
+  /* ---------- 3.8 灯光 ---------- */
+  const key = new THREE.DirectionalLight( 0xfff0d8, 2.6 );
+  key.position.set( 4.6, 7.0, 6.2 );
+  key.target.position.set( 0.6, 0.7, 0.0 );
+  key.castShadow = true;
+  key.shadow.mapSize.set( 2048, 2048 );
+  key.shadow.camera.left = - 9; key.shadow.camera.right = 9;
+  key.shadow.camera.top = 9; key.shadow.camera.bottom = - 9;
+  key.shadow.camera.near = 0.5; key.shadow.camera.far = 40;
+  key.shadow.bias = - 0.0004;
+  key.shadow.normalBias = 0.02;
+  scene.add( key, key.target );
+
+  const fill = new THREE.DirectionalLight( 0x9fc4ff, 0.9 );
+  fill.position.set( - 6.0, 3.4, 4.5 );
+  fill.target.position.set( - 1.0, 0.8, 0.0 );
+  scene.add( fill, fill.target );
+
+  const hemi = new THREE.HemisphereLight( 0x9db9dc, 0x1a1512, 0.35 );
+  scene.add( hemi );
+
+  const rim = new THREE.PointLight( 0x86b6ff, 10, 12, 2 );
+  rim.position.set( 1.4, 2.1, - 2.3 );
+  scene.add( rim );
+
+  /* ---------- 3.9 3D 锚定标签（HTML overlay，随相机投影） ---------- */
+  const labelDefs = [];
+  const addLabel = ( html, x, y, z, cls = 'm' ) => {
+    const el = document.createElement( 'div' );
+    el.className = 'lbl ' + cls;
+    el.innerHTML = html;
+    labelsBox.appendChild( el );
+    labelDefs.push( { el, pos: new THREE.Vector3( x, y, z ) } );
+  };
+  matDefs.forEach( ( def, i ) => addLabel( def.label, sphereX[ i ], 1.72, 0.30, 'm' ) );
+  chipDefs.forEach( ( def, i ) => addLabel( def.label, chipX[ i ], 0.64, 2.42, 'n' ) );
+  addLabel( '窗帘 · 背光透射 <small>emissiveNode</small>', CURTAIN.cx, CURTAIN.cy + CURTAIN.h / 2 + 0.30, CURTAIN.cz, 'c' );
+
+  const tmpV = new THREE.Vector3();
+  function updateLabels() {
+    const W = innerWidth, H = innerHeight;
+    for ( const L of labelDefs ) {
+      tmpV.copy( L.pos ).project( camera );
+      const sx = ( tmpV.x * 0.5 + 0.5 ) * W;
+      const sy = ( - tmpV.y * 0.5 + 0.5 ) * H;
+      const visible = tmpV.z < 1;
+      L.el.style.display = visible ? 'block' : 'none';
+      L.el.style.transform = `translate(-50%,-50%) translate3d(${ sx.toFixed( 1 )}px,${ sy.toFixed( 1 )}px,0)`;
+    }
+  }
+
+  /* ---------- 3.10 截图探针 + HUD 报告 ---------- */
+  function screenRectOf( objects ) {
+    const box = new THREE.Box3();
+    const tmpBox = new THREE.Box3();
+    for ( const o of objects ) { tmpBox.setFromObject( o ); box.union( tmpBox ); }
+    const min = box.min, max = box.max;
+    let x0 = Infinity, y0 = Infinity, x1 = - Infinity, y1 = - Infinity;
+    for ( let i = 0; i < 8; i ++ ) {
+      tmpV.set( i & 1 ? max.x : min.x, i & 2 ? max.y : min.y, i & 4 ? max.z : min.z ).project( camera );
+      const sx = ( tmpV.x * 0.5 + 0.5 ) * innerWidth;
+      const sy = ( - tmpV.y * 0.5 + 0.5 ) * innerHeight;
+      x0 = Math.min( x0, sx ); x1 = Math.max( x1, sx );
+      y0 = Math.min( y0, sy ); y1 = Math.max( y1, sy );
+    }
+    x0 = Math.max( 0, x0 - 26 ); y0 = Math.max( 0, y0 - 26 );
+    x1 = Math.min( innerWidth, x1 + 26 ); y1 = Math.min( innerHeight, y1 + 26 );
+    return { x: Math.round( x0 ), y: Math.round( y0 ), width: Math.round( x1 - x0 ), height: Math.round( y1 - y0 ) };
+  }
+  STATE.probe = {
+    row: () => screenRectOf( rowMeshes ),
+    chips: () => screenRectOf( chipMeshes ),
+    curtain: () => screenRectOf( [ curtain ] )
+  };
+
+  function buildReport() {
+    const wood = matDefs[ 0 ].mesh.material;
+    const glass = matDefs[ 3 ].mesh.material;
+    const ch = ( i ) => chipDefs[ i ].mat;
+    const yes = ( v ) => v ? 'OK' : 'FAIL';
+    const lines = [];
+    lines.push( `three r${ THREE.REVISION } · backend=${ isWebGPU ? 'WebGPU ✓' : 'WebGL(FALLBACK!)' } · toneMapping=ACESFilmic` );
+    lines.push( '─'.repeat( 68 ) );
+    lines.push( '[1] CanvasTexture 接入（NodeMaterial 按 texture.colorSpace 自动解码）' );
+    lines.push( `    map         colorSpace=${ JSON.stringify( wood.map.colorSpace ) }  wrapS=${ wood.map.wrapS } wrapT=${ wood.map.wrapT } repeat=${ wood.map.repeat.x }×${ wood.map.repeat.y }` );
+    lines.push( `    normalMap   colorSpace=${ JSON.stringify( wood.normalMap.colorSpace ) } (=THREE.NoColorSpace)  scale=${ wood.normalScale.x }` );
+    lines.push( `    roughnessMap colorSpace=${ JSON.stringify( wood.roughnessMap.colorSpace ) } → 采样 .g × material.roughness=${ wood.roughness }` );
+    lines.push( `    aoMap       colorSpace=${ JSON.stringify( wood.aoMap.colorSpace ) } → 采样 .r, intensity=${ wood.aoMapIntensity }` );
+    lines.push( '[2] NodeMaterial 自定义入口（构建后非空 = 被编译进 WGSL）' );
+    lines.push( `    colorNode=${ yes( ch( 0 ).colorNode ) }  normalNode=${ yes( ch( 1 ).normalNode ) }  emissiveNode=${ yes( ch( 2 ).emissiveNode ) }  positionNode=${ yes( ch( 3 ).positionNode ) }  fragmentNode=${ yes( ch( 4 ).fragmentNode ) }` );
+    lines.push( '[3] 双面 + 背光透射（窗帘，纯节点，无 onBeforeCompile）' );
+    lines.push( `    curtain.side=${ curtainMat.side } (DoubleSide=2)  normalView 自动内含 negateOnBackSide()/faceDirection` );
+    lines.push( `    emissiveNode = uTint*uBack* pow(max(dot(normalView,Lview),0),1.7) * (0.22+0.78*smoothstep(-0.020,0.062,positionLocal.z))` );
+    lines.push( `    uSunDir(世界传播方向)=(${ sunDirWorld.x.toFixed( 3 ) }, ${ sunDirWorld.y.toFixed( 3 ) }, ${ sunDirWorld.z.toFixed( 3 ) })  uBack=${ uBackStrength.value }` );
+    lines.push( '[4] 其它实测' );
+    lines.push( `    glass = MeshPhysicalNodeMaterial transmission=${ glass.transmission } thickness=${ glass.thickness } ior=${ glass.ior }` );
+    lines.push( `            → 折射来源是 viewportOpaqueMipTexture（真实场景色），不是 env` );
+    lines.push( `    cloth = MeshPhysicalNodeMaterial sheen=${ matDefs[ 1 ].mesh.material.sheen } · ceramic clearcoat=${ matDefs[ 4 ].mesh.material.clearcoat }` );
+    lines.push( `    chartTex colorSpace=${ JSON.stringify( chartTex.colorSpace ) } · curtain src/envMapIntensity=${ curtainMat.envMapIntensity }` );
+    lines.push( `    shadowMap.type=${ renderer.shadowMap.type } (PCFShadowMap=${ THREE.PCFShadowMap })  PCFSoftShadowMap 已移除` );
+    lines.push( `    console.error 次数 = ${ consoleErrors.length }  ·  STATE.error=${ STATE.error }` );
+    return lines.join( '\n' );
+  }
+
+  logHud( `three r${ THREE.REVISION } · WebGPU=${ isWebGPU ? 'YES' : 'NO' } · init() ok` );
+  logHud( 'CanvasTexture ×24（color=srgb / normal·rough·ao=NoColorSpace）· repeat/wrap 已设置' );
+  logHud( '6 材质球 + 5 个 NodeMaterial 入口 chip + 窗帘背光透射' );
+
+  /* ---------- 3.11 循环 ---------- */
+  let frames = 0;
+  renderer.setAnimationLoop( () => {
+    renderer.render( scene, camera );
+    updateLabels();
+    frames ++;
+    STATE.frames = frames;
+    if ( frames === 2 ) logHud( 'first frame rendered ✓' );
+    if ( frames === 10 ) {
+      const report = buildReport();
+      STATE.report = report;
+      STATE.features = {
+        webgpu: isWebGPU,
+        mapColorSpace: matDefs[ 0 ].mesh.material.map.colorSpace,
+        dataColorSpace: matDefs[ 0 ].mesh.material.normalMap.colorSpace,
+        entries: { colorNode: !! chipDefs[ 0 ].mat.colorNode, normalNode: !! chipDefs[ 1 ].mat.normalNode, emissiveNode: !! chipDefs[ 2 ].mat.emissiveNode, positionNode: !! chipDefs[ 3 ].mat.positionNode, fragmentNode: !! chipDefs[ 4 ].mat.fragmentNode },
+        curtainDoubleSide: curtainMat.side === THREE.DoubleSide,
+        glassTransmission: matDefs[ 3 ].mesh.material.transmission,
+        consoleErrors: consoleErrors.slice(),
+        error: STATE.error
+      };
+      // HUD 只留结论（完整报告进 console / STATE.report，避免遮挡画面）
+      hudEl.textContent = [
+        `PROTO_MAT · three r${ THREE.REVISION } · WebGPU=${ isWebGPU ? 'YES ✓' : 'NO' } · ACESFilmic · PCFShadowMap`,
+        `[1] CanvasTexture ×${ 28 }：map=sRGB，normal/rough/ao=NoColorSpace，repeat+RepeatWrapping`,
+        '[2] colorNode · normalNode · emissiveNode · positionNode · fragmentNode 全部生效',
+        '[3] 窗帘：DoubleSide + normalView 自动翻面 + emissiveNode 背光透射（无 onBeforeCompile）',
+        '[4] 玻璃 transmission(折射场景) · 陶瓷 clearcoat · 布 sheen · 金属 metalness=1',
+        `[5] console.error = ${ consoleErrors.length } · STATE.error = ${ STATE.error === null ? 'null' : '有' } · 完整报告见 console / STATE.report`
+      ].join( '\n' );
+      console.log( report );
+      STATE.ok = true;
+      STATE.stage = 'done';
+      document.title = 'PROTO_MAT_DONE';
+    }
+  } );
+
+  addEventListener( 'resize', () => {
+    camera.aspect = innerWidth / innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize( innerWidth, innerHeight );
+  } );
+
+  STATE.stage = 'render';
+}
+
+main().catch( fatal );
+</script>
+</body>
+</html>

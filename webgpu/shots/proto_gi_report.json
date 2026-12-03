@@ -1,0 +1,365 @@
+{
+  "pageUrl": "file:///E:/Codex/threejs_real/ds41/webgpu/proto_gi.html",
+  "viewport": {
+    "width": 1600,
+    "height": 900
+  },
+  "shots": [
+    {
+      "file": "E:\\Codex\\threejs_real\\ds41\\webgpu\\shots\\01_gi_off.png",
+      "label": "GI off (only direct sun light)",
+      "bytes": 82062
+    },
+    {
+      "file": "E:\\Codex\\threejs_real\\ds41\\webgpu\\shots\\02_gi_on.png",
+      "label": "GI on (probe field irradiance added to indirect diffuse)",
+      "bytes": 228119
+    },
+    {
+      "file": "E:\\Codex\\threejs_real\\ds41\\webgpu\\shots\\03_gi_moved_on.png",
+      "label": "box-A moved, probe field rebaked (GI on)",
+      "bytes": 238368
+    },
+    {
+      "file": "E:\\Codex\\threejs_real\\ds41\\webgpu\\shots\\04_gi_moved_off.png",
+      "label": "box-A moved, GI off (control: change is not from GI)",
+      "bytes": 77952
+    },
+    {
+      "file": "E:\\Codex\\threejs_real\\ds41\\webgpu\\shots\\05_gi_field_only.png",
+      "label": "probe-field irradiance visualized as emissive (spatial distribution check)",
+      "bytes": 274574
+    }
+  ],
+  "metrics": {
+    "gi_off": {
+      "avg": 0.20448,
+      "darkRatio": 0.3783,
+      "maxLum": 0.6691,
+      "grid9": [
+        0.0007,
+        0.3433,
+        0.231,
+        0.0006,
+        0.195,
+        0.2025,
+        0.2148,
+        0.3786,
+        0.2733
+      ],
+      "gi": false,
+      "boxMoved": false
+    },
+    "gi_on": {
+      "avg": 0.40604,
+      "darkRatio": 0,
+      "maxLum": 1.1214,
+      "grid9": [
+        0.068,
+        0.7065,
+        0.4504,
+        0.0577,
+        0.4508,
+        0.391,
+        0.396,
+        0.6806,
+        0.4542
+      ],
+      "gi": true,
+      "boxMoved": false
+    },
+    "gi_on_moved": {
+      "avg": 0.38276,
+      "darkRatio": 0,
+      "maxLum": 1.0691,
+      "grid9": [
+        0.0694,
+        0.7132,
+        0.446,
+        0.0642,
+        0.439,
+        0.3181,
+        0.4019,
+        0.6549,
+        0.3362
+      ],
+      "gi": true,
+      "boxMoved": true
+    },
+    "gi_off_moved": {
+      "avg": 0.19134,
+      "darkRatio": 0.3798,
+      "maxLum": 0.6691,
+      "grid9": [
+        0.0007,
+        0.3433,
+        0.231,
+        0.0006,
+        0.1752,
+        0.1736,
+        0.2148,
+        0.3729,
+        0.2085
+      ],
+      "gi": false,
+      "boxMoved": true
+    },
+    "gi_debug_emissive": {
+      "avg": 0.49394,
+      "darkRatio": 0,
+      "maxLum": 1.1185,
+      "grid9": [
+        0.3035,
+        0.7387,
+        0.5642,
+        0.2603,
+        0.5704,
+        0.4565,
+        0.4584,
+        0.6722,
+        0.4196
+      ],
+      "gi": true,
+      "boxMoved": true
+    }
+  },
+  "pageLogs": [
+    "renderer WebGPURenderer backend: WebGPUBackend",
+    "GI OFF",
+    "gpu timestamp(compute pass) = 0.561152 ms",
+    "bake#1 submit=21.90ms gpu=287.20ms readback=3.90ms probeFlux avg=5.3891 max=8.9403",
+    "bench(3 dispatches ×5) fence median=3.00ms min=2.50ms submit median=0.20ms",
+    "GPU timestamp (3 dispatches) = 2.207 ms",
+    "gpu timestamp(compute pass) = 0.561152 ms",
+    "bake#2 submit=0.10ms gpu=4.00ms readback=2.90ms probeFlux avg=5.3891 max=8.9403",
+    "ready probes=384 dirs=128 passes=3"
+  ],
+  "consoleLogs": [
+    "[log] [proto-gi] renderer WebGPURenderer backend: WebGPUBackend",
+    "[log] [proto-gi] GI OFF",
+    "[log] [proto-gi] GILightingModel.indirectDiffuse attached (first material)",
+    "[log] [proto-gi] gpu timestamp(compute pass) = 0.561152 ms",
+    "[log] [proto-gi] bake#1 submit=21.90ms gpu=287.20ms readback=3.90ms probeFlux avg=5.3891 max=8.9403",
+    "[log] [proto-gi] bench(3 dispatches ×5) fence median=3.00ms min=2.50ms submit median=0.20ms",
+    "[log] [proto-gi] GPU timestamp (3 dispatches) = 2.207 ms",
+    "[log] [proto-gi] gpu timestamp(compute pass) = 0.561152 ms",
+    "[log] [proto-gi] bake#2 submit=0.10ms gpu=4.00ms readback=2.90ms probeFlux avg=5.3891 max=8.9403",
+    "[log] [proto-gi] ready probes=384 dirs=128 passes=3",
+    "[log] [proto-gi] GI OFF",
+    "[log] [proto-gi] GI ON",
+    "[log] [proto-gi] gpu timestamp(compute pass) = 0.5632 ms",
+    "[log] [proto-gi] bake#3 submit=0.30ms gpu=4.10ms readback=8.30ms probeFlux avg=5.3891 max=8.9403",
+    "[log] [proto-gi] move box-A → RIGHT [1.55,0,-0.1] [2.95,1.7,1.3]",
+    "[log] [proto-gi] gpu timestamp(compute pass) = 0.57344 ms",
+    "[log] [proto-gi] bake#4 submit=0.20ms gpu=4.90ms readback=0.70ms probeFlux avg=5.3747 max=9.1001",
+    "[log] [proto-gi] GI OFF",
+    "[log] [proto-gi] GI ON",
+    "[log] [proto-gi] gpu timestamp(compute pass) = 3.519488 ms",
+    "[log] [proto-gi] bake#5 submit=0.00ms gpu=10.20ms readback=3.00ms probeFlux avg=5.3747 max=9.1001",
+    "[log] [proto-gi] debugGI ON (direct light off, emitting field only)",
+    "[log] [proto-gi] debugGI OFF",
+    "[log] [proto-gi] move box-A → LEFT [-2.2,0,-2.1] [-0.8,1.7,-0.7]",
+    "[log] [proto-gi] gpu timestamp(compute pass) = 2.367488 ms",
+    "[log] [proto-gi] bake#6 submit=0.20ms gpu=7.40ms readback=5.20ms probeFlux avg=5.3891 max=8.9403",
+    "[log] [proto-gi] GI ON",
+    "[log] [proto-gi] gpu timestamp(compute pass) = 2.356224 ms",
+    "[log] [proto-gi] bake#7 submit=0.10ms gpu=8.60ms readback=2.80ms probeFlux avg=5.3891 max=8.9403"
+  ],
+  "consoleErrors": [],
+  "ok": true,
+  "stats": {
+    "bakeCalls": 4,
+    "lastSubmitMs": 0.19999999925494194,
+    "lastGpuMs": 4.900000000372529,
+    "lastReadbackMs": 0.7000000001862645,
+    "lastProbeAvg": 5.3747,
+    "lastProbeMax": 9.1001,
+    "timestampMs": 2.207,
+    "history": [
+      {
+        "call": 1,
+        "submitMs": 21.9,
+        "gpuMs": 287.2,
+        "readbackMs": 3.9,
+        "probeAvg": 5.3891,
+        "probeMax": 8.9403
+      },
+      {
+        "call": 2,
+        "submitMs": 0.1,
+        "gpuMs": 4,
+        "readbackMs": 2.9,
+        "probeAvg": 5.3891,
+        "probeMax": 8.9403
+      },
+      {
+        "call": 3,
+        "submitMs": 0.3,
+        "gpuMs": 4.1,
+        "readbackMs": 8.3,
+        "probeAvg": 5.3891,
+        "probeMax": 8.9403
+      },
+      {
+        "call": 4,
+        "submitMs": 0.2,
+        "gpuMs": 4.9,
+        "readbackMs": 0.7,
+        "probeAvg": 5.3747,
+        "probeMax": 9.1001
+      }
+    ],
+    "compileMs": 287.20000000018626,
+    "bench": {
+      "runs": [
+        {
+          "submitMs": 0.2,
+          "fenceMs": 3.8
+        },
+        {
+          "submitMs": 0.3,
+          "fenceMs": 3.9
+        },
+        {
+          "submitMs": 0.2,
+          "fenceMs": 3
+        },
+        {
+          "submitMs": 0.2,
+          "fenceMs": 2.5
+        },
+        {
+          "submitMs": 0.1,
+          "fenceMs": 2.6
+        }
+      ],
+      "fenceMin": 2.5,
+      "fenceMedian": 3,
+      "submitMedian": 0.2
+    }
+  },
+  "env": {
+    "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0",
+    "canvas": [
+      1600,
+      900
+    ],
+    "probeGrid": [
+      8,
+      6,
+      8
+    ],
+    "probes": 384,
+    "dirs": 128,
+    "rings": 3,
+    "boxes": 8,
+    "timestampQuery": "supported",
+    "timestampResult": "0.561 ms"
+  },
+  "boxes": [
+    {
+      "name": "floor",
+      "min": [
+        -4.6,
+        -0.3,
+        -4.6
+      ],
+      "max": [
+        4.6,
+        0,
+        4.6
+      ]
+    },
+    {
+      "name": "wall-back",
+      "min": [
+        -4.6,
+        0,
+        -4.6
+      ],
+      "max": [
+        4.6,
+        5.2,
+        -4
+      ]
+    },
+    {
+      "name": "wall-left",
+      "min": [
+        -4.6,
+        0,
+        -4.6
+      ],
+      "max": [
+        -4,
+        5.2,
+        4.6
+      ]
+    },
+    {
+      "name": "wall-right",
+      "min": [
+        4,
+        0,
+        -4.6
+      ],
+      "max": [
+        4.6,
+        5.2,
+        4.6
+      ]
+    },
+    {
+      "name": "wall-front",
+      "min": [
+        -4.6,
+        0,
+        4
+      ],
+      "max": [
+        4.6,
+        0.14,
+        4.6
+      ]
+    },
+    {
+      "name": "box-A",
+      "min": [
+        1.55,
+        0,
+        -0.1
+      ],
+      "max": [
+        2.95,
+        1.7,
+        1.3
+      ]
+    },
+    {
+      "name": "box-B",
+      "min": [
+        0.8,
+        0,
+        -0.6
+      ],
+      "max": [
+        1,
+        2.8,
+        1.6
+      ]
+    },
+    {
+      "name": "box-C",
+      "min": [
+        1.4,
+        0,
+        -3.4
+      ],
+      "max": [
+        2.5,
+        0.8,
+        -2.3
+      ]
+    }
+  ]
+}

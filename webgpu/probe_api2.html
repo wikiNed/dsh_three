@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>probe2</title></head>
+<body>
+<script type="importmap">
+{ "imports": {
+  "three": "https://unpkg.com/three@0.187.0/build/three.webgpu.js",
+  "three/webgpu": "https://unpkg.com/three@0.187.0/build/three.webgpu.js",
+  "three/tsl": "https://unpkg.com/three@0.187.0/build/three.tsl.js",
+  "three/addons/": "https://unpkg.com/three@0.187.0/examples/jsm/"
+} }
+</script>
+<script type="module">
+const out = [];
+try {
+  const mods = {
+    Bloom:      await import('three/addons/tsl/display/BloomNode.js'),
+    Godrays:    await import('three/addons/tsl/display/GodraysNode.js'),
+    SSGI:       await import('three/addons/tsl/display/SSGINode.js'),
+    GTAO:       await import('three/addons/tsl/display/GTAONode.js'),
+    DOF:        await import('three/addons/tsl/display/DepthOfFieldNode.js'),
+    Film:       await import('three/addons/tsl/display/FilmNode.js'),
+    ChromAber:  await import('three/addons/tsl/display/ChromaticAberrationNode.js'),
+    SMAA:       await import('three/addons/tsl/display/SMAANode.js'),
+    SSR:        await import('three/addons/tsl/display/SSRNode.js'),
+    Gaussian:   await import('three/addons/tsl/display/GaussianBlurNode.js'),
+  };
+  for (const [k, m] of Object.entries(mods)) {
+    out.push(k + ' -> ' + Object.keys(m).join(', '));
+  }
+} catch (e) {
+  out.push('ERR ' + e.message);
+}
+document.title = 'PROBE2_DONE';
+document.body.innerHTML = '<pre>' + out.join('\n') + '</pre>';
+window.__probe = { done: true, out };
+</script>
+</body></html>

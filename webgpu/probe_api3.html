@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>probe3</title></head>
+<body>
+<script type="importmap">
+{ "imports": {
+  "three": "https://unpkg.com/three@0.187.0/build/three.webgpu.js",
+  "three/webgpu": "https://unpkg.com/three@0.187.0/build/three.webgpu.js",
+  "three/tsl": "https://unpkg.com/three@0.187.0/build/three.tsl.js",
+  "three/addons/": "https://unpkg.com/three@0.187.0/examples/jsm/"
+} }
+</script>
+<script type="module">
+const out = [];
+const grab = async (p) => (await import(p)).default;
+const mods = [
+  ['bloom',    'BloomNode.js',    'bloom'],
+  ['godrays',  'GodraysNode.js',  'godrays'],
+  ['ssgi',     'SSGINode.js',     'ssgi'],
+  ['ao',       'GTAONode.js',     'ao'],
+  ['dof',      'DepthOfFieldNode.js', 'dof'],
+  ['film',     'FilmNode.js',     'film'],
+  ['chroma',   'ChromaticAberrationNode.js', 'chromaticAberration'],
+  ['smaa',     'SMAANode.js',     'smaa'],
+];
+for (const [label, file, key] of mods) {
+  try {
+    const m = await import('three/addons/tsl/display/' + file);
+    const fn = m[key];
+    out.push('=== ' + label + ' ===\n' + String(fn).replace(/\s+/g, ' ').slice(0, 520));
+  } catch (e) {
+    out.push('=== ' + label + ' === ERR ' + e.message);
+  }
+}
+document.title = 'PROBE3_DONE';
+document.body.innerHTML = '<pre>' + out.join('\n\n') + '</pre>';
+window.__probe = { done: true, out };
+</script>
+</body></html>

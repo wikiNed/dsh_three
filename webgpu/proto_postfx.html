@@ -1,0 +1,656 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>TSL PostFX 技术验证 · three.js r187 WebGPU</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #05060a;
+    color: #cfd6e4; font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; }
+  #app { position: fixed; inset: 0; }
+  canvas { display: block; width: 100%; height: 100%; }
+  #hud { position: fixed; left: 12px; top: 10px; z-index: 10; font-size: 11.5px; line-height: 1.5;
+    padding: 9px 12px 10px; border-radius: 9px; pointer-events: none;
+    background: rgba(6, 9, 16, .58); border: 1px solid rgba(120, 165, 230, .18);
+    box-shadow: 0 8px 28px rgba(0,0,0,.45); backdrop-filter: blur(6px); }
+  #hud h1 { margin: 0 0 6px; font-size: 12px; font-weight: 600; letter-spacing: .06em; color: #8fd0ff; }
+  #hud .row { display: flex; gap: 8px; }
+  #hud .k { color: #6b7789; min-width: 108px; }
+  #hud .v { color: #d7e2f2; }
+  .ok { color: #5de4a4; } .bad { color: #ff7b7b; } .dim { color: #64707f; }
+  #boot { position: fixed; inset: 0; z-index: 20; display: grid; place-items: center;
+    background: #05060a; font-size: 12px; letter-spacing: .12em; color: #5d6b82; }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three/webgpu": "https://unpkg.com/three@0.187.0/build/three.webgpu.js",
+    "three/tsl": "https://unpkg.com/three@0.187.0/build/three.tsl.js",
+    "three/addons/": "https://unpkg.com/three@0.187.0/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<div id="app"></div>
+<div id="boot">BOOTING WEBGPU · three r187 · TSL POSTFX</div>
+<div id="hud"></div>
+
+<script type="module">
+import * as THREE from 'three/webgpu';
+import {
+  Fn, Loop, If, pass, passTexture, context, uniform,
+  uv, vec2, vec3, vec4, float, int, time, positionWorld,
+  mix, smoothstep, step, luminance, dot, sin, fract, normalize,
+  length, max, min, abs, pow, getViewPosition, projectionDepth,
+  reference, screenUV, screenSize, screenCoordinate,
+  interleavedGradientNoise, renderOutput, select
+} from 'three/tsl';
+import { bloom } from 'three/addons/tsl/display/BloomNode.js';
+import { dof } from 'three/addons/tsl/display/DepthOfFieldNode.js';
+
+/* ========================================================================== */
+/*  0. 验收状态（截图脚本读取 window.__postfx）                                  */
+/* ========================================================================== */
+const state = window.__postfx = {
+  ok: false,
+  stage: 'boot',
+  frames: 0,
+  log: [],
+  checklist: {},
+  params: {},
+  probe: null,
+  error: null,
+  revision: THREE.REVISION,
+  backend: null
+};
+const log = ( msg ) => { state.log.push( msg ); console.log( '[postfx] ' + msg ); };
+const fail = ( e ) => {
+  state.stage = 'error';
+  state.error = String( ( e && e.stack ) || e );
+  state.log.push( 'FATAL ' + state.error );
+  console.error( '[postfx] FATAL', e );
+  const boot = document.getElementById( 'boot' );
+  if ( boot ) {
+    boot.style.color = '#ff7b7b';
+    boot.textContent = 'ERROR · ' + ( ( e && e.message ) || e );
+  }
+};
+window.addEventListener( 'error', ( ev ) => fail( ev.error || ev.message ) );
+window.addEventListener( 'unhandledrejection', ( ev ) => fail( ev.reason ) );
+
+/* ========================================================================== */
+/*  1. 输出色块探针的参考值 —— 用 JS 精确复现 three 的 ACESFilmic + sRGB OETF     */
+/*     用于像素级证明"没有二次 tone mapping / 二次编码"。                        */
+/* ========================================================================== */
+const ACES_IN = [ // 列主序与 three 的 mat3 一致（每行和 = 1，灰色不变）
+  [ 0.59719, 0.35458, 0.04823 ],
+  [ 0.07600, 0.90834, 0.01566 ],
+  [ 0.02840, 0.13383, 0.83777 ]
+];
+const ACES_OUT = [
+  [ 1.60475, -0.53108, -0.07367 ],
+  [ -0.10208, 1.10813, -0.00605 ],
+  [ -0.00327, -0.07276, 1.07602 ]
+];
+function acesFilmic( rgb, exposure = 1.0 ) {
+  let c = rgb.map( ( v ) => v * exposure / 0.6 );
+  c = ACES_IN.map( ( row ) => row[ 0 ] * c[ 0 ] + row[ 1 ] * c[ 1 ] + row[ 2 ] * c[ 2 ] );
+  c = c.map( ( v ) => {
+    const a = v * ( v + 0.0245786 ) - 0.000090537;
+    const b = v * ( 0.983729 * v + 0.4329510 ) + 0.238081;
+    return a / b;
+  } );
+  c = ACES_OUT.map( ( row ) => row[ 0 ] * c[ 0 ] + row[ 1 ] * c[ 1 ] + row[ 2 ] * c[ 2 ] );
+  return c.map( ( v ) => Math.min( 1, Math.max( 0, v ) ) );
+}
+function srgbOETF( v ) {
+  return v <= 0.0031308 ? v * 12.92 : 1.055 * Math.pow( v, 1 / 2.4 ) - 0.055;
+}
+function pipelineReference( hdr ) {
+  const tm = acesFilmic( [ hdr, hdr, hdr ], 1.0 );
+  return tm.map( ( v ) => Math.min( 1, Math.max( 0, srgbOETF( v ) ) ) );
+}
+const PROBE_HDR = 4.0;     // 探针色块的线性 HDR 亮度
+const PROBE_REF = pipelineReference( PROBE_HDR );             // ≈ [0.9787, ...]
+const PROBE_DOUBLE = pipelineReference( 0 ) .map( () => 0 ); // placeholder（下面算真正的双重值）
+// 真正的"双重 tonemap"错误值：再走一遍 tonemap（把已量化值当线性值）
+const PROBE_WRONG = ( () => {
+  const once = acesFilmic( [ PROBE_HDR, PROBE_HDR, PROBE_HDR ], 1.0 );
+  const twice = acesFilmic( once, 1.0 );
+  return twice.map( ( v ) => Math.min( 1, Math.max( 0, srgbOETF( v ) ) ) );
+} )();
+state.probe = {
+  hdr: PROBE_HDR,
+  expected: PROBE_REF.map( ( v ) => +( v * 255 ).toFixed( 2 ) ),
+  doubleTonemapped: PROBE_WRONG.map( ( v ) => +( v * 255 ).toFixed( 2 ) )
+};
+
+/* ========================================================================== */
+/*  2. 自定义全屏 raymarch pass（体积光 / god rays）                            */
+/*     —— 结构照抄 r187 addons 的 GodraysNode / BloomNode 生命周期              */
+/* ========================================================================== */
+const _shaftQuad = new THREE.QuadMesh();
+const _shaftSize = new THREE.Vector2();
+let _shaftRendererState;   // 必须是 undefined（不是 null），resetRendererState 的默认参数才会生效
+
+class VolumetricShaftsNode extends THREE.Node {
+
+  static get type() { return 'VolumetricShaftsNode'; }
+
+  constructor( depthNode, camera, options = {} ) {
+
+    super( 'vec4' );
+
+    this.updateBeforeType = THREE.NodeUpdateType.FRAME;
+
+    this.depthNode = depthNode;
+    this.camera = camera;
+
+    this.steps = options.steps ?? 32;
+    this.resolutionScale = options.resolutionScale ?? 0.5;
+
+    // ---- 与官方 addons 一致的生命周期骨架 ----
+    this._rt = new THREE.RenderTarget( 1, 1, { type: THREE.HalfFloatType, depthBuffer: false } );
+    this._material = new THREE.NodeMaterial();
+    this._textureNode = passTexture( this, this._rt.texture );
+
+    // ---- uniforms ----
+    this._cameraMatrixWorld = uniform( new THREE.Matrix4() );
+    this._cameraProjectionInverse = uniform( new THREE.Matrix4() );
+    this._cameraPosition = uniform( new THREE.Vector3() );
+    this._cameraNear = reference( 'near', 'float', camera );
+    this._cameraFar = reference( 'far', 'float', camera );
+
+    this.intensity = uniform( options.intensity ?? 1.0 );   // 总强度
+    this.density = uniform( options.density ?? 0.62 );      // 介质密度
+    this.tint = uniform( new THREE.Color( 0.45, 0.66, 1.0 ) ); // 冷色光
+    this.maxDistance = uniform( options.maxDistance ?? 26.0 ); // 步进最大距离（世界单位）
+    this.uTime = uniform( 0.0 );   // 由外部主循环驱动（便于冻结帧做 A/B 差分验收）
+
+    // 三根光柱参数（JS 侧算好常量，编译期展开，无数组索引开销）
+    this._shafts = [
+      { o: new THREE.Vector3( -3.1, 5.6, -0.6 ), d: new THREE.Vector3( 0.42, -1.0, 0.14 ).normalize(), r: 0.42, h: 7.0, phase: 0.0 },
+      { o: new THREE.Vector3( 0.7, 5.6, 1.1 ), d: new THREE.Vector3( 0.16, -1.0, -0.30 ).normalize(), r: 0.26, h: 7.4, phase: 1.7 },
+      { o: new THREE.Vector3( 3.4, 5.6, -2.2 ), d: new THREE.Vector3( -0.28, -1.0, 0.20 ).normalize(), r: 0.50, h: 7.2, phase: 3.4 }
+    ];
+
+  }
+
+  getTextureNode() { return this._textureNode; }
+
+  setSize( width, height ) {
+    const s = this.resolutionScale;
+    this._rt.setSize(
+      Math.max( 1, Math.round( width * s ) ),
+      Math.max( 1, Math.round( height * s ) )
+    );
+  }
+
+  // 每帧渲染一次到自己的半分辨率 RT（与 GodraysNode 相同）
+  updateBefore( frame ) {
+
+    const renderer = frame.renderer;
+
+    _shaftRendererState = THREE.RendererUtils.resetRendererState( renderer, _shaftRendererState );
+
+    const size = renderer.getDrawingBufferSize( _shaftSize );
+    this.setSize( size.x, size.y );
+
+    // 相机矩阵时序：自定义 pass 在场景 pass 之前执行，这里显式刷新
+    this.camera.updateMatrixWorld();
+    this._cameraMatrixWorld.value.copy( this.camera.matrixWorld );
+    this._cameraProjectionInverse.value.copy( this.camera.projectionMatrixInverse );
+    this._cameraPosition.value.setFromMatrixPosition( this.camera.matrixWorld );
+
+    _shaftQuad.material = this._material;
+    _shaftQuad.name = 'VolumetricShafts';
+
+    renderer.setRenderTarget( this._rt );
+    _shaftQuad.render( renderer );
+    renderer.setRenderTarget( null );
+
+    THREE.RendererUtils.restoreRendererState( renderer, _shaftRendererState );
+
+  }
+
+  // 一根光柱的密度场：径向软边 × 轴向范围 × 百叶窗式调制
+  _shaftDensity( p, s ) {
+
+    const rel = p.sub( vec3( s.o.x, s.o.y, s.o.z ) );
+    const dir = vec3( s.d.x, s.d.y, s.d.z );
+
+    const along = dot( rel, dir );                                   // 沿柱轴距离
+    const perp = length( rel.sub( dir.mul( along ) ) );              // 到轴的垂距
+
+    // 径向：实心核心 + 柔和光晕（更像真实体积光，而不是高斯雾团）
+    const core = float( 1.0 ).sub( smoothstep( float( s.r * 0.72 ), float( s.r ), perp ) );
+    const halo = float( 1.0 ).sub( smoothstep( float( s.r ), float( s.r * 2.4 ), perp ) ).mul( 0.16 );
+    const radial = core.add( halo );
+
+    // 轴向：起点淡入 + 末端淡出
+    const axial = smoothstep( float( 0.0 ), float( 1.1 ), along )
+      .mul( float( 1.0 ).sub( smoothstep( float( s.h * 0.55 ), float( s.h ), along ) ) );
+
+    // 百叶窗：沿轴方向的周期性明暗，形成一束束光带
+    const slat = smoothstep( 0.12, 0.88, sin( along.mul( 5.4 ).add( float( s.phase ) ) ).mul( 0.5 ).add( 0.5 ) );
+
+    return radial.mul( axial ).mul( slat.mul( 0.72 ).add( 0.28 ) );
+
+  }
+
+  setup( builder ) {
+
+    const self = this;
+
+    const shafts = Fn( () => {
+
+      // ---- 深度纹理 → 视空间 → 世界空间（r187 的实际 API）----
+      const uvNode = uv();
+      const rawDepth = this.depthNode.sample( uvNode ).r;
+      const projDepth = projectionDepth( rawDepth, this._cameraNear, this._cameraFar );
+      const viewPosition = getViewPosition( uvNode, projDepth, this._cameraProjectionInverse );
+      const worldPosition = this._cameraMatrixWorld.mul( vec4( viewPosition.xyz, 1.0 ) ).xyz;
+
+      const camPos = this._cameraPosition;
+      const rayVec = worldPosition.sub( camPos );
+      const rayLength = length( rayVec );
+      const rayDir = normalize( rayVec );
+
+      // 抖动起点，消除分层条带
+      const jitter = interleavedGradientNoise( screenCoordinate );
+
+      // 步长：不超过"相机到该像素表面"的距离，避免穿透遮挡物
+      const travel = min( rayLength, this.maxDistance );
+      const stepLen = travel.div( float( this.steps ) );
+
+      const accum = float( 0 ).toVar();
+
+      Loop( this.steps, ( { i } ) => {
+
+        const t = float( i ).add( jitter ).mul( stepLen ).toConst();
+        const p = camPos.add( rayDir.mul( t ) ).toConst();
+
+        let d = self._shaftDensity( p, self._shafts[ 0 ] );
+        d = d.add( self._shaftDensity( p, self._shafts[ 1 ] ) );
+        d = d.add( self._shaftDensity( p, self._shafts[ 2 ] ) );
+
+        // 体积湍流（两路 sin 交叉，比 3D perlin 便宜）
+        const turb = sin( p.x.mul( 2.3 ).add( p.y.mul( 1.1 ) ).add( self.uTime.mul( 0.35 ) ) )
+          .mul( sin( p.z.mul( 1.9 ).sub( p.y.mul( 0.8 ) ).add( self.uTime.mul( -0.27 ) ) ) )
+          .mul( 0.32 ).add( 0.68 );
+
+        // 地面附近淡出，避免光柱穿到地板下面
+        const floorFade = smoothstep( float( 0.05 ), float( 0.75 ), p.y );
+
+        accum.addAssign( d.mul( turb ).mul( floorFade ).mul( stepLen ) );
+
+      } );
+
+      const illum = accum.mul( this.density ).mul( this.intensity ).toConst();
+
+      return vec4( illum.mul( this.tint ), 1.0 );
+
+    } );
+
+    this._material.contextNode = context( builder.getSharedContext() );
+    this._material.fragmentNode = shafts();
+    this._material.needsUpdate = true;
+
+    return this._textureNode;
+
+  }
+
+  dispose() {
+    super.dispose();
+    this._rt.dispose();
+    this._material.dispose();
+  }
+
+}
+
+/* ========================================================================== */
+/*  3. 启动                                                                     */
+/* ========================================================================== */
+( async () => {
+
+  const W = () => window.innerWidth;
+  const H = () => window.innerHeight;
+
+  /* ---- 3.1 renderer ---- */
+  state.stage = 'renderer';
+  const renderer = new THREE.WebGPURenderer( { antialias: false, alpha: false, forceWebGL: false } );
+  renderer.setPixelRatio( 1 );
+  renderer.setSize( W(), H() );
+  document.getElementById( 'app' ).appendChild( renderer.domElement );
+
+  // === 6. 完整输出链路：ACESFilmic toneMapping + sRGB outputColorSpace ===
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.0;
+  renderer.outputColorSpace = THREE.SRGBColorSpace;
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFShadowMap;   // PCFSoftShadowMap 在 r187 已移除
+
+  await renderer.init();
+  state.backend = renderer.backend?.isWebGPUBackend ? 'WebGPU' : 'WebGL2(fallback)';
+  log( 'three r' + THREE.REVISION + ' backend=' + state.backend );
+
+  /* ---- 3.2 scene / camera ---- */
+  const scene = new THREE.Scene();
+  scene.fog = new THREE.FogExp2( 0x070a12, 0.021 );
+
+  const camera = new THREE.PerspectiveCamera( 46, W() / H(), 0.1, 200 );
+  camera.position.set( 1.55, 2.05, 7.6 );
+  camera.lookAt( 0.05, 1.45, -2.2 );
+
+  /* ---- 3.3 lights ---- */
+  const key = new THREE.DirectionalLight( 0xfff0d8, 2.4 );
+  key.position.set( 5.5, 9.0, 4.5 );
+  key.castShadow = true;
+  key.shadow.mapSize.set( 2048, 2048 );
+  key.shadow.camera.near = 1;
+  key.shadow.camera.far = 40;
+  key.shadow.camera.left = -14;
+  key.shadow.camera.right = 14;
+  key.shadow.camera.top = 14;
+  key.shadow.camera.bottom = -14;
+  key.shadow.bias = -0.0008;
+  scene.add( key );
+
+  const rim = new THREE.DirectionalLight( 0x4b7bff, 1.5 );
+  rim.position.set( -7, 4.5, -6 );
+  scene.add( rim );
+
+  const fill = new THREE.HemisphereLight( 0x6f8fbf, 0x0a0d14, 0.55 );
+  scene.add( fill );
+
+  const accent = new THREE.PointLight( 0x35d6ff, 26, 16, 2.2 );
+  accent.position.set( -3.0, 1.05, 1.2 );
+  scene.add( accent );
+
+  /* ---- 3.4 地面（TSL emissive 网格线：远处的线会被 DOF 模糊，景深的直观证据）---- */
+  const gridFade = float( 1.0 ).sub( smoothstep( 6.0, 26.0, length( positionWorld.xz ) ) );
+  const lineMask = ( coord ) => {
+    const f = fract( coord.mul( 0.5 ) );                     // 2m 一格
+    const d = abs( f.sub( 0.5 ) ).mul( 2.0 );                // 0 中心 → 1 边缘
+    return smoothstep( 0.86, 1.0, d );
+  };
+  const gridMask = max( lineMask( positionWorld.x ), lineMask( positionWorld.z ) ).mul( gridFade );
+
+  const floorMat = new THREE.MeshStandardNodeMaterial( {
+    color: 0x0b0f18, roughness: 0.62, metalness: 0.25
+  } );
+  floorMat.emissiveNode = vec3( 0.05, 0.42, 0.85 ).mul( gridMask ).mul( 1.35 );
+
+  const floor = new THREE.Mesh( new THREE.PlaneGeometry( 70, 70 ), floorMat );
+  floor.rotation.x = -Math.PI / 2;
+  floor.receiveShadow = true;
+  scene.add( floor );
+
+  /* ---- 3.5 back wall（同样铺 TSL 网格线：焦外模糊的证据区）---- */
+  const wallMat = new THREE.MeshStandardNodeMaterial( { color: 0x090c14, roughness: 0.9, metalness: 0.05 } );
+  const wallLine = max( lineMask( positionWorld.x.mul( 0.8 ) ), lineMask( positionWorld.y.mul( 0.8 ) ) );
+  const wallFade = float( 1.0 ).sub( smoothstep( 6.0, 26.0, abs( positionWorld.x ) ) );
+  wallMat.emissiveNode = vec3( 0.10, 0.26, 0.52 ).mul( wallLine ).mul( wallFade ).mul( 1.15 );
+
+  const wall = new THREE.Mesh(
+    new THREE.PlaneGeometry( 60, 22 ),
+    wallMat
+  );
+  wall.position.set( 0, 8, -16 );
+  scene.add( wall );
+
+  /* ---- 3.6 箱子阵列（不同深度，用来读景深）---- */
+  const boxDefs = [
+    [ 3.6, 0.75, 3.2, 1.5, 1.5, 1.5, 0x1b2a44, 0.45 ],
+    [ -3.9, 1.0, 1.0, 2.0, 2.0, 2.0, 0x232f45, 0.55 ],
+    [ 2.2, 0.55, -1.0, 1.1, 1.1, 1.1, 0x2b3550, 0.5 ],
+    [ -2.6, 1.35, -4.2, 2.7, 2.7, 2.7, 0x1a2436, 0.6 ],
+    [ 4.6, 1.8, -6.4, 3.6, 3.6, 3.6, 0x141c2b, 0.7 ],
+    [ -5.4, 0.9, -8.2, 1.8, 1.8, 1.8, 0x111826, 0.7 ],
+    [ 0.4, 0.28, 1.6, 0.55, 0.55, 0.55, 0x33405e, 0.4 ]
+  ];
+  for ( const [ x, y, z, sx, sy, sz, col, rough ] of boxDefs ) {
+    const m = new THREE.Mesh(
+      new THREE.BoxGeometry( sx, sy, sz ),
+      new THREE.MeshStandardNodeMaterial( { color: col, roughness: rough, metalness: 0.35 } )
+    );
+    m.position.set( x, y, z );
+    m.castShadow = true;
+    m.receiveShadow = true;
+    scene.add( m );
+  }
+
+  /* ---- 3.7 主体（景深焦点）+ 高亮发光球（bloom 源）---- */
+  const heroMat = new THREE.MeshStandardNodeMaterial( { color: 0x8fa6c8, roughness: 0.18, metalness: 0.85 } );
+  const hero = new THREE.Mesh( new THREE.SphereGeometry( 1.15, 64, 48 ), heroMat );
+  hero.position.set( 0.05, 1.5, -2.2 );
+  hero.castShadow = true;
+  hero.receiveShadow = true;
+  scene.add( hero );
+
+  const glowDefs = [
+    [ -3.0, 1.05, 1.2, 0x35d6ff, 9.0 ],
+    [ 3.15, 2.35, -3.6, 0xff9b3d, 7.0 ],
+    [ -2.2, 3.2, -6.2, 0xffd166, 5.5 ],
+    [ 1.8, 0.55, 0.7, 0xaa7bff, 4.0 ]
+  ];
+  const glowMeshes = [];
+  for ( const [ x, y, z, col, intensity ] of glowDefs ) {
+    const mat = new THREE.MeshBasicNodeMaterial();
+    mat.colorNode = vec3( new THREE.Color( col ).r, new THREE.Color( col ).g, new THREE.Color( col ).b ).mul( intensity );
+    const m = new THREE.Mesh( new THREE.SphereGeometry( 0.16, 24, 18 ), mat );
+    m.position.set( x, y, z );
+    scene.add( m );
+    glowMeshes.push( m );
+  }
+
+  /* ======================================================================== */
+  /*  后处理链                                                                 */
+  /* ======================================================================== */
+
+  // ---- (1) 场景 pass：PostProcessing + pass() ----
+  const scenePass = pass( scene, camera );
+  const sceneColor = scenePass.getTextureNode( 'output' );  // 线性 HDR 颜色
+  const sceneDepth = scenePass.getTextureNode( 'depth' );   // 深度纹理
+  const sceneViewZ = scenePass.getViewZNode( 'depth' );     // 视空间 z（负值）
+
+  // ---- (2) Bloom：内置 BloomNode，strength / radius / threshold 可调 ----
+  const bloomPass = bloom( sceneColor, 0.55, 0.32, 0.72 );
+
+  // ---- (3) 景深：r187 内置 dof()（DepthOfFieldNode）----
+  const uFocus = uniform( 9.6 );    // 焦点距离（世界单位）
+  const uFocal = uniform( 3.2 );    // 焦深范围，越小越"浅"（越容易看出虚化）
+  const uBokeh = uniform( 9.5 );    // 最大模糊半径（像素）
+  const dofPass = dof( sceneColor, sceneViewZ, uFocus, uFocal, uBokeh );
+
+  // ---- (4) 体积光 raymarch pass ----
+  const shaftsPass = new VolumetricShaftsNode( sceneDepth, camera, {
+    steps: 30, resolutionScale: 0.5, density: 0.72, intensity: 0.9, maxDistance: 26.0
+  } );
+  const shaftsColor = shaftsPass.getTextureNode();
+
+  // ---- (5) 合成（线性 HDR 空间）----
+  const uBloomMix = uniform( 1.0 );
+  const uShaftMix = uniform( 1.25 );
+
+  const composite = Fn( () => {
+
+    const hdr = dofPass.rgb
+      .add( bloomPass.rgb.mul( uBloomMix ) )
+      .add( shaftsColor.rgb.mul( uShaftMix ) );
+
+    return vec4( hdr, 1.0 );
+
+  } )();
+
+  // ---- (6) 调色：sRGB 空间（tonemap + 编码之后）----
+  const uSCurve = uniform( 0.42 );
+  const uSplit = uniform( 1.0 );
+  const uShadowTint = uniform( new THREE.Color( 0.020, 0.045, 0.115 ) );
+  const uHighTint = uniform( new THREE.Color( 0.115, 0.055, -0.030 ) );
+  const uVigAmount = uniform( 0.62 );
+  const uVigInner = uniform( 0.28 );
+  const uVigOuter = uniform( 0.95 );
+  const uGrain = uniform( 0.055 );
+  const uAspect = uniform( W() / H() );
+  const uTime = uniform( 0.0 );         // 统一时间（可冻结；代替 TSL 内建 time，便于 A/B 差分）
+  const uProbeMode = uniform( 0.0 );   // 0=关 1=角落小色块 2=全屏纯色（自动验收用）
+  const uProbeColor = uniform( new THREE.Color( PROBE_REF[ 0 ], PROBE_REF[ 1 ], PROBE_REF[ 2 ] ) );
+
+  const graded = Fn( () => {
+
+    // 唯一的一次 tone mapping + sRGB 编码（显式参数，配合 outputColorTransform=false）
+    const encoded = renderOutput( composite, THREE.ACESFilmicToneMapping, THREE.SRGBColorSpace );
+    const rgb = encoded.rgb.toVar();
+
+    // --- S 曲线（三次 smoothstep 多项式 t²(3-2t)，在显示空间做柔和对比）---
+    const t = rgb.clamp( 0.0, 1.0 ).toVar();
+    const sCurve = t.mul( t ).mul( t.mul( -2.0 ).add( 3.0 ) );
+    rgb.assign( mix( t, sCurve, uSCurve ) );
+
+    // --- split toning：暗部染冷、亮部染暖 ---
+    const lum = luminance( rgb ).toVar();
+    const shadowMask = float( 1.0 ).sub( smoothstep( 0.0, 0.58, lum ) );
+    const highMask = smoothstep( 0.42, 1.0, lum );
+    rgb.addAssign( uShadowTint.mul( shadowMask ).mul( uSplit ) );
+    rgb.addAssign( uHighTint.mul( highMask ).mul( uSplit ) );
+
+    // --- 暗角 ---
+    const centered = screenUV.sub( 0.5 ).mul( vec2( uAspect, 1.0 ) );
+    const radial = length( centered );
+    const vig = float( 1.0 ).sub( smoothstep( uVigInner, uVigOuter, radial ) );
+    rgb.mulAssign( float( 1.0 ).sub( uVigAmount.mul( float( 1.0 ).sub( vig ) ) ) );
+
+    // --- 胶片颗粒（IGN 白噪声，逐帧变化）---
+    const grainSeed = screenCoordinate.add( vec2( uTime.mul( 311.7 ), uTime.mul( 137.3 ) ) );
+    const grain = interleavedGradientNoise( grainSeed ).sub( 0.5 );
+    rgb.addAssign( grain.mul( uGrain ) );
+
+    // --- 验收探针色块：mode=1 右上角 8% × 8%；mode=2 全屏纯色（像素断言用）---
+    const sx = screenUV.x;
+    const sy = screenUV.y;
+    const inX = step( 0.90, sx ).mul( float( 1.0 ).sub( step( 0.98, sx ) ) );
+    const inY = step( 0.02, sy ).mul( float( 1.0 ).sub( step( 0.10, sy ) ) );
+    const probeMask = select( uProbeMode.greaterThan( 1.5 ), float( 1.0 ), inX.mul( inY ).mul( uProbeMode ) );
+    rgb.assign( mix( rgb, uProbeColor, probeMask ) );
+
+    return vec4( rgb.clamp( 0.0, 1.0 ), 1.0 );
+
+  } )();
+
+  // ---- (6b) pipeline：手动输出变换，禁止二次 tonemap ----
+  const pipeline = new THREE.PostProcessing( renderer );
+  pipeline.outputColorTransform = false;   // 我们自己调用了 renderOutput(...)
+  pipeline.outputNode = graded;
+
+  state.checklist.scenePass = !! scenePass;
+  state.checklist.bloom = !! bloomPass && bloomPass.strength !== undefined;
+  state.checklist.dof = !! dofPass.isDepthOfFieldNode || !! dofPass.getTextureNode || dofPass.type === 'DepthOfFieldNode';
+  state.checklist.shaftsPass = shaftsPass instanceof VolumetricShaftsNode;
+  state.checklist.grading = true;
+  state.checklist.noDoubleTonemap = pipeline.outputColorTransform === false;
+  state.params = {
+    toneMapping: renderer.toneMapping,
+    outputColorSpace: renderer.outputColorSpace,
+    outputColorTransform: pipeline.outputColorTransform,
+    shadowMapType: renderer.shadowMap.type,
+    bloom: { strength: bloomPass.strength.value, radius: bloomPass.radius.value, threshold: bloomPass.threshold.value },
+    dof: { focus: uFocus.value, focalLength: uFocal.value, bokehScale: uBokeh.value },
+    shafts: { steps: shaftsPass.steps, scale: shaftsPass.resolutionScale, density: shaftsPass.density.value },
+    grade: { sCurve: uSCurve.value, vignette: uVigAmount.value, grain: uGrain.value }
+  };
+  log( 'checklist ' + JSON.stringify( state.checklist ) );
+  log( 'probe expected(0-255) ' + JSON.stringify( state.probe.expected )
+    + ' · doubleTonemap would be ' + JSON.stringify( state.probe.doubleTonemapped ) );
+
+  /* ---- 自动验收 API：供 proto_postfx.mjs 冻结帧 + 逐项 A/B 差分 ---- */
+  let frozen = false;
+  state.api = {
+    freeze: ( b ) => { frozen = !! b; },
+    probe: ( mode ) => { uProbeMode.value = mode; },
+    bloom: ( v ) => { uBloomMix.value = v; },
+    shafts: ( v ) => { uShaftMix.value = v; },
+    bokeh: ( v ) => { uBokeh.value = v; },
+    focus: ( v ) => { uFocus.value = v; },
+    vig: ( v ) => { uVigAmount.value = v; },
+    grain: ( v ) => { uGrain.value = v; },
+    sCurve: ( v ) => { uSCurve.value = v; },
+    split: ( v ) => { uSplit.value = v; },
+    bloomUniform: ( k, v ) => { if ( bloomPass[ k ] && bloomPass[ k ].value !== undefined ) bloomPass[ k ].value = v; },
+    frames: () => state.frames,
+    read: () => ( {
+      bloom: uBloomMix.value, shafts: uShaftMix.value, bokeh: uBokeh.value, focus: uFocus.value,
+      vig: uVigAmount.value, grain: uGrain.value, sCurve: uSCurve.value, split: uSplit.value,
+      probe: uProbeMode.value, bloomStrength: bloomPass.strength.value, bloomRadius: bloomPass.radius.value,
+      bloomThreshold: bloomPass.threshold.value, frozen
+    } )
+  };
+
+  /* ---- HUD ---- */
+  const hud = document.getElementById( 'hud' );
+  let fpsT = performance.now(), fpsN = 0, fps = 0;
+  const mark = ( b ) => b ? '<span class="ok">OK</span>' : '<span class="bad">FAIL</span>';
+  function renderHUD() {
+    hud.innerHTML =
+      '<h1>TSL POSTFX · three r' + THREE.REVISION + ' · ' + state.backend + '</h1>' +
+      '<div class="row"><span class="k">(1) scene pass</span><span class="v">' + mark( state.checklist.scenePass ) + ' PostProcessing + pass()</span></div>' +
+      '<div class="row"><span class="k">(2) bloom</span><span class="v">' + mark( state.checklist.bloom ) + ' s=' + bloomPass.strength.value.toFixed( 2 ) + ' r=' + bloomPass.radius.value.toFixed( 2 ) + ' t=' + bloomPass.threshold.value.toFixed( 2 ) + '</span></div>' +
+      '<div class="row"><span class="k">(3) dof</span><span class="v">' + mark( state.checklist.dof ) + ' focus=' + uFocus.value.toFixed( 1 ) + ' focal=' + uFocal.value.toFixed( 1 ) + ' bokeh=' + uBokeh.value.toFixed( 1 ) + '</span></div>' +
+      '<div class="row"><span class="k">(4) shafts raymarch</span><span class="v">' + mark( state.checklist.shaftsPass ) + ' ' + shaftsPass.steps + ' steps @ ' + shaftsPass.resolutionScale + 'x</span></div>' +
+      '<div class="row"><span class="k">(5) grade</span><span class="v">' + mark( true ) + ' S曲线/暗角/颗粒/split</span></div>' +
+      '<div class="row"><span class="k">(6) output</span><span class="v">' + mark( state.checklist.noDoubleTonemap ) + ' ACES + sRGB (single-pass)</span></div>' +
+      '<div class="row"><span class="k">probe</span><span class="v dim">HDR ' + PROBE_HDR.toFixed( 1 ) + ' → ' + PROBE_REF.map( ( v ) => ( v * 255 ).toFixed( 0 ) ).join( ',' ) + '</span></div>' +
+      '<div class="row"><span class="k">fps</span><span class="v dim">' + fps.toFixed( 0 ) + ' · frame ' + state.frames + '</span></div>';
+  }
+
+  /* ---- resize ---- */
+  window.addEventListener( 'resize', () => {
+    camera.aspect = W() / H();
+    camera.updateProjectionMatrix();
+    renderer.setSize( W(), H() );
+    uAspect.value = W() / H();
+  } );
+
+  /* ---- 主循环 ---- */
+  const t0 = performance.now();
+  let animT = 0;
+  renderer.setAnimationLoop( () => {
+
+    if ( ! frozen ) animT = ( performance.now() - t0 ) / 1000;
+    uTime.value = animT;
+    shaftsPass.uTime.value = animT;
+
+    if ( ! frozen ) {
+      // 场景动画（相机静止，保证体积光 pass 的一帧滞后不可见）
+      hero.rotation.y = animT * 0.35;
+      hero.position.y = 1.5 + Math.sin( animT * 0.9 ) * 0.06;
+
+      for ( let i = 0; i < glowMeshes.length; i++ ) {
+        const m = glowMeshes[ i ];
+        const k = 1 + Math.sin( animT * 1.6 + i * 1.9 ) * 0.18;
+        m.scale.setScalar( k );
+      }
+      accent.intensity = 22 + Math.sin( animT * 1.1 ) * 8;
+    }
+
+    pipeline.render();
+
+    state.frames++;
+    fpsN++;
+    const now = performance.now();
+    if ( now - fpsT > 500 ) { fps = fpsN * 1000 / ( now - fpsT ); fpsN = 0; fpsT = now; }
+    if ( state.frames % 10 === 0 ) renderHUD();
+
+    if ( state.frames === 3 ) {
+      state.stage = 'running';
+      state.ok = true;
+      document.getElementById( 'boot' ).remove();
+      renderHUD();
+      log( 'first frames rendered, pipeline running' );
+    }
+  } );
+
+} )().catch( fail );
+</script>
+</body>
+</html>

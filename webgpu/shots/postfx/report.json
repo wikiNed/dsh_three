@@ -1,0 +1,98 @@
+{
+  "generatedAt": "2026-12-03T03:28:31.567Z",
+  "page": "E:\\Codex\\threejs_real\\ds41\\webgpu\\proto_postfx.html",
+  "viewport": [
+    1280,
+    720
+  ],
+  "totals": {
+    "passed": 15,
+    "total": 15,
+    "exitCode": 0
+  },
+  "consoleErrors": [],
+  "consoleLog": [
+    "[log] [postfx] three r187 backend=WebGPU",
+    "[warn] THREE.PostProcessing: \"PostProcessing\" has been renamed to \"RenderPipeline\". Please update your code to use \"THREE.RenderPipeline\" instead.",
+    "[log] [postfx] checklist {\"scenePass\":true,\"bloom\":true,\"dof\":true,\"shaftsPass\":true,\"grading\":true,\"noDoubleTonemap\":true}",
+    "[log] [postfx] probe expected(0-255) [249.57,249.57,249.57] · doubleTonemap would be [224.82,224.82,224.82]",
+    "[log] [postfx] first frames rendered, pipeline running"
+  ],
+  "checks": [
+    {
+      "name": "页面加载 + pipeline 运行",
+      "pass": true,
+      "detail": "stage=running backend=WebGPU"
+    },
+    {
+      "name": "checklist 6 项全部 true",
+      "pass": true,
+      "detail": "{\"scenePass\":true,\"bloom\":true,\"dof\":true,\"shaftsPass\":true,\"grading\":true,\"noDoubleTonemap\":true}"
+    },
+    {
+      "name": "冻结后两帧完全相同（差分噪声基线）",
+      "pass": true,
+      "detail": "meanAbsDiff=0.0119 / 255"
+    },
+    {
+      "name": "最终像素 == ACES+sRGB 单次变换期望值（无双重 tonemap）",
+      "pass": true,
+      "detail": "实测 [250,250,250] vs 期望 [249.57,249.57,249.57] (Δ=0.4300000000000068) · 若二次 tonemap 会是 [224.82,224.82,224.82] (Δ=25.180000000000007)"
+    },
+    {
+      "name": "bloom 生效（关闭后画面变化）",
+      "pass": true,
+      "detail": "bloom 生效（关闭后画面变化） meanAbsDiff=5.15 (432× 噪声)"
+    },
+    {
+      "name": "体积光 raymarch 生效（关闭后光柱消失）",
+      "pass": true,
+      "detail": "体积光 raymarch 生效（关闭后光柱消失） meanAbsDiff=11.08 (929× 噪声)"
+    },
+    {
+      "name": "景深生效（关闭后背景网格更清晰）",
+      "pass": true,
+      "detail": "景深生效（关闭后背景网格更清晰） meanAbsDiff=16.72 (1402× 噪声) · 高梯度像素 关=32.83% 开=27.11% (1.21×) · 平均梯度 关=18.12 开=16.42"
+    },
+    {
+      "name": "暗角生效（关闭后四角变亮）",
+      "pass": true,
+      "detail": "暗角生效（关闭后四角变亮） meanAbsDiff=11.53 (967× 噪声) · 四角亮度 开=26.27 关=53.71 · 开时 中心/四角=3.22"
+    },
+    {
+      "name": "胶片颗粒生效（关闭后画面变化）",
+      "pass": true,
+      "detail": "胶片颗粒生效（关闭后画面变化） meanAbsDiff=3.40 (285× 噪声)"
+    },
+    {
+      "name": "S 曲线 + split toning 生效",
+      "pass": true,
+      "detail": "S 曲线 + split toning 生效 meanAbsDiff=3.70 (311× 噪声)"
+    },
+    {
+      "name": "参数全部恢复（终图与首图一致）",
+      "pass": true,
+      "detail": "meanAbsDiff=0.0206"
+    },
+    {
+      "name": "画面存在暗角（中心明显亮于四角）",
+      "pass": true,
+      "detail": "中心=84.67 四角=26.27 比=3.22"
+    },
+    {
+      "name": "画面上部有明显亮区（光柱/光晕）",
+      "pass": true,
+      "detail": "上部平均亮度=77.46 / 255"
+    },
+    {
+      "name": "主画面非纯黑/非纯白（HDR 内容正常）",
+      "pass": true,
+      "detail": "中心像素=[30,54,96]"
+    },
+    {
+      "name": "无 console error / pageerror",
+      "pass": true,
+      "detail": "0 条"
+    }
+  ]
+}

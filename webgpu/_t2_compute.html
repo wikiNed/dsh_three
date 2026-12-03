@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>T2 · uniformArray / fragment storage / nested loop</title>
+<style>
+  html,body{margin:0;height:100%;background:#0a0a0b;color:#9fe0a0;font:12px/1.5 monospace}
+  pre{margin:8px}
+  canvas{display:none}
+</style>
+</head>
+<body>
+<pre id="log"></pre>
+
+<script type="importmap">
+{
+  "imports": {
+    "three/webgpu": "https://unpkg.com/three@0.187.0/build/three.webgpu.js",
+    "three/tsl": "https://unpkg.com/three@0.187.0/build/three.tsl.js"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three/webgpu';
+import {
+  Fn, storage, instanceIndex, uniform, uniformArray, vec2, vec3, vec4, float, int, uvec2,
+  Loop, If, uv, screenUV, mix, floor, clamp, select
+} from 'three/tsl';
+
+const log = [];
+const say = (s) => { log.push(s); document.getElementById('log').textContent = log.join('\n'); };
+window.__result = { ok: false, log };
+window.__done = false;
+
+async function main() {
+  say('revision ' + THREE.REVISION);
+  const renderer = new THREE.WebGPURenderer({ antialias: false });
+  renderer.setSize(64, 64);
+  renderer.setPixelRatio(1);
+  await renderer.init();
+  say('init ok backend=' + renderer.backend?.constructor?.name);
+
+  const N = 256;
+  const attr = new THREE.StorageBufferAttribute(new Float32Array(N * 4), 4);
+  const bufW = storage(attr, 'vec4');            // compute 写
+  const bufR = storage(attr, 'vec4').toReadOnly(); // fragment 读
+
+  // ---------- T4: uniformArray(vec4 x 8) ----------
+  let ok4 = false, note4 = '';
+  try {
+    const arr = [];
+    for (let i = 0; i < 8; i++) arr.push(new THREE.Vector4(i, i + 0.5, i + 0.25, 1));
+    const uA = uniformArray(arr);
+    say('uniformArray type=' + uA.constructor.name + ' elementType=' + uA.elementType + ' arrayLen=' + uA.array.length);
+    const t4 = Fn(() => {
+      bufW.element(instanceIndex).assign(uA.element(instanceIndex.mod(8)));
+    })().compute(N);
+    await renderer.computeAsync(t4);
+    const rb4 = new Float32Array(await renderer.getArrayBufferAsync(attr));
+    say('T4 [0..7]=' + Array.from(rb4.slice(0, 8)).join(',') + ' [8..11]=' + Array.from(rb4.slice(8, 12)).join(','));
+    ok4 = rb4[0] === 0 && rb4[4] === 1 && rb4[5] === 1.5 && rb4[6] === 1.25 && rb4[8] === 0;
+    note4 = 'uniformArray(vec4[8]).element() OK';
+  } catch (e) { note4 = 'EXC ' + e.message; }
+  say('T4 ' + (ok4 ? 'PASS' : 'FAIL') + ' ' + note4);
+
+  // ---------- T6: 嵌套 Loop + If（raycast 结构预演） ----------
+  let ok6 = false, note6 = '';
+  try {
+    const attr6 = new THREE.StorageBufferAttribute(new Float32Array(64 * 4), 4);
+    const buf6 = storage(attr6, 'vec4');
+    const k6 = Fn(() => {
+      const acc = float(0).toVar('acc');
+      Loop(8, ({ i }) => {              // 外层：方向
+        Loop({ start: 0, end: 4, name: 'j' }, ({ j }) => {  // 内层：box
+          If(j.equal(2), () => {
+            acc.addAssign(i.add(1));
+          });
+        });
+      });
+      buf6.element(instanceIndex).assign(vec4(acc, 0, 0, 1));
+    })().compute(64);
+    await renderer.computeAsync(k6);
+    const rb6 = new Float32Array(await renderer.getArrayBufferAsync(attr6));
+    // sum_{i=0..7} (i+1) = 36
+    say('T6 acc=' + rb6[0]);
+    ok6 = rb6[0] === 36;
+    note6 = '嵌套 Loop{name:j} + If OK';
+  } catch (e) { note6 = 'EXC ' + (e.stack || e.message); }
+  say('T6 ' + (ok6 ? 'PASS' : 'FAIL') + ' ' + note6);
+
+  // ---------- T5: fragment 读 storage buffer（三线性采样预演） ----------
+  let ok5 = false, note5 = '';
+  try {
+    // 4x4x2 = 32 探针，值 = (px/4, py/2, pz/4, 1)
+    const PX = 4, PY = 2, PZ = 4, PC = 32;
+    const pattr = new THREE.StorageBufferAttribute(new Float32Array(PC * 4), 4);
+    const pbufW = storage(ppler(pattr), 'vec4');
+    const pbufR = storage(pattr, 'vec4').toReadOnly();
+    const kp = Fn(() => {
+      const idx = int(instanceIndex);
+      const ix = idx.mod(PX);
+      const iy = idx.div(PX).mod(PY);
+      const iz = idx.div(PX * PY);
+      pbufW.element(idx).assign(vec4(
+        float(ix).div(PX - 1), float(iy).div(PY - 1), float(iz).div(PZ - 1), 1.0
+      ));
+    })().compute(PC);
+    await renderer.computeAsync(kp);
+
+    // 材质里采样：把 screenUV 映射到探针空间 [-1,1]^3，三线性
+    const pmin = vec3(-1, -1, -1);
+    const pstep = vec3(2 / (PX - 1), 2 / (PY - 1), 2 / (PZ - 1));
+    function sampleTrilinear(p) {
+      const lf = clamp(p.sub(pmin).div(pstep), vec3(0), vec3(PX - 1, PY - 1, PZ - 1));
+      const i0 = vec3(floor(lf.x), floor(lf.y), floor(lf.z));
+      const f = lf.sub(i0);
+      const c = (dx, dy, dz) => {
+        const ix = clamp(i0.x.add(dx), 0, PX - 1);
+        const iy = clamp(i0.y.add(dy), 0, PY - 1);
+        const iz = clamp(i0.z.add(dz), 0, PZ - 1);
+        const idx = int(iz.mul(PX * PY).add(iy.mul(PX)).add(ix));
+        return pbufR.element(idx);
+      };
+      const c00 = mix(c(0, 0, 0), c(1, 0, 0), f.x);
+      const c10 = mix(c(0, 1, 0), c(1, 1, 0), f.x);
+      const c01 = mix(c(0, 0, 1), c(1, 0, 1), f.x);
+      const c11 = mix(c(0, 1, 1), c(1, 1, 1), f.x);
+      const c0 = mix(c00, c10, f.y);
+      const c1 = mix(c01, c11, f.y);
+      return mix(c0, c1, f.z);
+    }
+
+    const mat = new THREE.MeshBasicNodeMaterial();
+    mat.colorNode = sampleTrilinear(vec3(screenUV.x.mul(2).sub(1), screenUV.y.mul(2).sub(1), 0.0)).rgb;
+    const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), mat);
+    quad.frustumCulled = false;
+    const scene = new THREE.Scene();
+    scene.add(quad);
+    const cam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
+    cam.position.z = 1;
+
+    renderer.toneMapping = THREE.NoToneMapping;
+    const rt = new THREE.RenderTarget(16, 16, { type: THREE.FloatType, colorSpace: THREE.NoColorSpace });
+    renderer.setRenderTarget(rt);
+    renderer.render(scene, cam);
+    const px = await renderer.readRenderTargetPixelsAsync(rt, 0, 0, 16, 16);
+    const arr = px instanceof Float32Array ? px : new Float32Array(px.buffer || px);
+    say('T5 rt px type=' + arr.constructor.name + ' len=' + arr.length + ' first8=' + Array.from(arr.slice(0, 8)).map(v => v.toFixed(3)).join(','));
+    say('T5 corners: BL=' + Array.from(arr.slice(0, 4)).map(v => v.toFixed(3)) + ' TR@row15=' + Array.from(arr.slice(15 * 64 + 60, 15 * 64 + 64)).map(v => v.toFixed(3)));
+    // 三线性在 (0,0) 应得 (0, 0.5?, 0) 附近；右下角 (1,1) -> (1,0,1)
+    const bl = arr.slice(0, 4);
+    ok5 = Math.abs(bl[0]) < 0.06 && Math.abs(bl[2]) < 0.06 && arr.length === 16 * 16 * 4;
+    note5 = 'fragment storageBuffer read + 三线性插值 OK';
+  } catch (e) { note5 = 'EXC ' + (e.stack || e.message); say('T5 exception: ' + (e.stack || e.message)); }
+  say('T5 ' + (ok5 ? 'PASS' : 'FAIL') + ' ' + note5);
+
+  window.__result = { ok: ok4 && ok5 && ok6, t4: ok4, t5: ok5, t6: ok6, log };
+  window.__done = true;
+}
+
+// 小工具：避免上面写错变量名
+function ppler(x) { return x; }
+
+main().catch((e) => {
+  say('ERROR ' + (e && e.stack ? e.stack : e));
+  window.__result = { ok: false, error: String(e && e.stack ? e.stack : e), log };
+  window.__done = true;
+});
+</script>
+</body>
+</html>

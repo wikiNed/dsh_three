@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>probe</title></head>
+<body>
+<script type="importmap">
+{ "imports": {
+  "three": "https://unpkg.com/three@0.187.0/build/three.webgpu.js",
+  "three/webgpu": "https://unpkg.com/three@0.187.0/build/three.webgpu.js",
+  "three/tsl": "https://unpkg.com/three@0.187.0/build/three.tsl.js"
+} }
+</script>
+<script type="module">
+import * as THREE from 'three/webgpu';
+import * as TSL from 'three/tsl';
+
+const out = [];
+out.push('REV=' + THREE.REVISION);
+out.push('POST=' + Object.keys(THREE).filter(k => /Post|Pass|Pipeline|Bloom|Render$/i.test(k)).sort().join(','));
+out.push('TSL=' + Object.keys(TSL).filter(k => /^(pass|mrt|output|uniform|texture|screenUV|depth|normal|vec[234]|float|color|bloom|gaussian|smaa|fxaa|traa|dof|bokeh|ssgi|ssr|ao|tone|film|grain)/i.test(k)).sort().slice(0, 120).join(','));
+document.title = 'PROBE_DONE';
+document.body.innerHTML = '<pre id="o">' + out.join('\n\n') + '</pre>';
+window.__probe = { done: true, out };
+</script>
+</body></html>

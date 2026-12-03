@@ -1,0 +1,1012 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>three r187 · WebGPU Compute 动态辐照度探针场 GI</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0a0c10; overflow: hidden;
+    font: 12px/1.55 ui-monospace, SFMono-Regular, Consolas, "Courier New", monospace; color: #cbd5e1; }
+  #app { position: fixed; inset: 0; }
+  #hud { position: fixed; left: 12px; top: 12px; padding: 10px 13px; z-index: 9;
+    background: rgba(8, 11, 16, .82); border: 1px solid #223040; border-radius: 8px;
+    white-space: pre; pointer-events: none; box-shadow: 0 6px 24px rgba(0,0,0,.45); }
+  #hud b { color: #7dd3fc; font-weight: 600; }
+  #hud .ok { color: #4ade80; } #hud .bad { color: #f87171; } #hud .warn { color: #fbbf24; }
+  #hud .dim { color: #64748b; }
+  #ctl { position: fixed; left: 12px; bottom: 12px; display: flex; gap: 8px; z-index: 9; }
+  button { pointer-events: auto; background: #1b2431; border: 1px solid #33465c; color: #e2e8f0;
+    border-radius: 6px; padding: 5px 10px; cursor: pointer; font: inherit; transition: .12s; }
+  button:hover { background: #24303f; }
+  button.on { background: #0284c7; border-color: #38bdf8; color: #04121d; font-weight: 700; }
+  #err { position: fixed; right: 12px; top: 12px; max-width: 46vw; padding: 8px 10px; z-index: 20;
+    background: rgba(60, 10, 10, .92); border: 1px solid #7f1d1d; border-radius: 8px;
+    color: #fecaca; white-space: pre-wrap; display: none; }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three/webgpu": "https://unpkg.com/three@0.187.0/build/three.webgpu.js",
+    "three/tsl": "https://unpkg.com/three@0.187.0/build/three.tsl.js"
+  }
+}
+</script>
+</head>
+<body>
+<div id="app"></div>
+<div id="hud">booting…</div>
+<div id="ctl">
+  <button id="btnGI">GI: OFF</button>
+  <button id="btnMove">移动盒子</button>
+  <button id="btnBake">重新烘焙</button>
+</div>
+<div id="err"></div>
+
+<script type="module">
+import * as THREE from 'three/webgpu';
+import {
+	Fn, uniform, storage, instanceIndex, Loop, float, vec3, vec4, int,
+	select, abs, max, min, mod, div, sqrt, sin, cos, mix, clamp, floor, sign, dot,
+	BRDF_Lambert, diffuseContribution, positionWorld, normalWorld, uint
+} from 'three/tsl';
+
+/* =====================================================================================
+   0. 配置
+   ===================================================================================== */
+
+const CFG = {
+
+	// 探针网格
+	GX: 8, GY: 6, GZ: 8,
+	NUM_DIRS: 128,          // 每个探针的半球/全球方向采样数 (fibonacci sphere)
+	BOUNCE_ROUNDS: 3,       // dispatch 轮数：A→B, B→A, A→B（其中后 2 轮含间接光）
+	WG_SIZE: 64,
+
+	// 探针覆盖体（世界空间）
+	PROBE_MIN: [ - 3.15, 0.55, - 3.15 ],
+	PROBE_MAX: [ 3.15, 4.30, 3.15 ],
+
+	// 太阳（方向光）
+	// 与 DirectionalLight 的 direction/intensity 保持一致
+	// 从左前上方照射：相机在右前方，因此能看到盒子向右后方投下的长阴影
+	SUN_POS: [ - 5.20, 8.80, 5.60 ],
+	SUN_TARGET: [ 0.0, 0.4, 0.0 ],
+	SUN_COLOR: [ 1.0, 0.94, 0.82 ],
+	SUN_INTENSITY: 3.6,
+
+	// 天空（未命中任何几何体时的入射辐亮度）
+	SKY_UP: [ 0.50, 0.66, 0.95 ],
+	SKY_DOWN: [ 0.09, 0.09, 0.11 ],
+	SKY_INTENSITY: 1.0,
+
+	// 太近的命中视为"穿透"（避免探针恰好落在几何体内部时整片变黑）
+	MIN_HIT_T: 0.06,
+
+	// GI 增益（只影响材质采样，不参与烘焙；用于展示强度可调）
+	GI_GAIN: 1.0
+};
+
+const NPROBE = CFG.GX * CFG.GY * CFG.GZ;
+const GOLDEN_ANGLE = Math.PI * ( 3.0 - Math.sqrt( 5.0 ) );
+const PROBE_STEP = [
+	( CFG.PROBE_MAX[ 0 ] - CFG.PROBE_MIN[ 0 ] ) / ( CFG.GX - 1 ),
+	( CFG.PROBE_MAX[ 1 ] - CFG.PROBE_MIN[ 1 ] ) / ( CFG.GY - 1 ),
+	( CFG.PROBE_MAX[ 2 ] - CFG.PROBE_MIN[ 2 ] ) / ( CFG.GZ - 1 )
+];
+
+/* ---------------------------------------------------------------- 场景盒子（AABB == 可见 mesh）
+   8 个轴对齐盒子同时驱动：(a) 光栅化可见网格  (b) compute 里的 slab raycast 场景
+   albedo 用 sRGB hex，线性值同时喂给 GPU uniform。                                    */
+
+const HEX = ( h ) => { const c = new THREE.Color( h ); return [ c.r, c.g, c.b ]; };
+
+const SCENE_BOXES = [
+	// 0 地面
+	{ name: 'floor', min: [ - 4.6, - 0.30, - 4.6 ], max: [ 4.6, 0.0, 4.6 ], color: 0xcfc7b6 },
+	// 1 后墙 (-z)
+	{ name: 'wall-back', min: [ - 4.6, 0.0, - 4.6 ], max: [ 4.6, 5.2, - 4.0 ], color: 0xeae5dc },
+	// 2 左墙 (-x) 暖橙
+	{ name: 'wall-left', min: [ - 4.6, 0.0, - 4.6 ], max: [ - 4.0, 5.2, 4.6 ], color: 0xc9603a },
+	// 3 右墙 (+x) 冷蓝
+	{ name: 'wall-right', min: [ 4.0, 0.0, - 4.6 ], max: [ 4.6, 5.2, 4.6 ], color: 0x3f6fbf },
+	// 4 前墙 (+z)：改成矮踢脚，让相机从房间外正前方看进去（diorama 视角）
+	{ name: 'wall-front', min: [ - 4.6, 0.0, 4.0 ], max: [ 4.6, 0.14, 4.6 ], color: 0xd8d3c9 },
+	// 5 主盒 A（红）—— 动态移动对象
+	{ name: 'box-A', min: [ - 2.20, 0.0, - 2.10 ], max: [ - 0.80, 1.70, - 0.70 ], color: 0xd93a26 },
+	// 6 遮挡板 B（白）
+	{ name: 'box-B', min: [ 0.80, 0.0, - 0.60 ], max: [ 1.00, 2.80, 1.60 ], color: 0xf0ede6 },
+	// 7 小台 C
+	{ name: 'box-C', min: [ 1.40, 0.0, - 3.40 ], max: [ 2.50, 0.80, - 2.30 ], color: 0xdfe4ee }
+];
+
+const BOX_COUNT = SCENE_BOXES.length;   // 8 (编译期常量 → JS 展开 slab 测试)
+
+// 移动盒 A 的目标位置（世界空间中心平移）
+const MOVE_A = { min: [ 1.55, 0.0, - 0.10 ], max: [ 2.95, 1.70, 1.30 ] };
+
+const boxes = SCENE_BOXES.map( ( b ) => ( {
+	name: b.name,
+	color: b.color,
+	min: b.min.slice(),
+	max: b.max.slice(),
+	albedo: HEX( b.color )
+} ) );
+
+function resetBoxes() {
+
+	for ( let i = 0; i < BOX_COUNT; i ++ ) {
+
+		boxes[ i ].min = SCENE_BOXES[ i ].min.slice();
+		boxes[ i ].max = SCENE_BOXES[ i ].max.slice();
+
+	}
+
+}
+
+let boxMoved = false;
+
+/* =====================================================================================
+   1. renderer / scene / camera
+   ===================================================================================== */
+
+const hudEl = document.getElementById( 'hud' );
+const errEl = document.getElementById( 'err' );
+const logs = [];
+const LOG = ( ...a ) => { const s = a.join( ' ' ); logs.push( s ); console.log( '[proto-gi]', s ); };
+const REPORT = () => ( { ok: true, logs, stats: stats, env: envInfo } );
+
+window.onerror = ( m, s, l, c ) => { errEl.style.display = 'block'; errEl.textContent = `ERROR: ${m}\n@${s}:${l}:${c}`; };
+
+const renderer = new THREE.WebGPURenderer( { antialias: true, trackTimestamp: true } );
+renderer.setPixelRatio( Math.min( devicePixelRatio, 2 ) );
+renderer.setSize( innerWidth, innerHeight );
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.0;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFShadowMap;
+document.getElementById( 'app' ).appendChild( renderer.domElement );
+
+await renderer.init();
+
+// 调试：拦截 createShaderModule，把生成的 WGSL 留在 window.__shaders 里（?debug 时启用）
+const DEBUG_WGSL = location.search.includes( 'debug' );
+window.__shaders = [];
+
+if ( DEBUG_WGSL && renderer.backend?.device ) {
+
+	const dev = renderer.backend.device;
+	const origCSM = dev.createShaderModule.bind( dev );
+	dev.createShaderModule = function ( desc ) {
+
+		window.__shaders.push( desc.code || '' );
+		return origCSM( desc );
+
+	};
+
+}
+
+LOG( 'renderer', renderer.isWebGPURenderer ? 'WebGPURenderer' : '?', 'backend:', renderer.backend?.constructor?.name );
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color( 0x0a0c10 );
+
+let measRT = null; // measure() 用的离屏渲染目标（首次调用时创建）
+
+const camera = new THREE.PerspectiveCamera( 40, innerWidth / innerHeight, 0.05, 120 );
+camera.position.set( 2.30, 4.10, 8.70 );
+camera.lookAt( 0.0, 1.15, - 0.60 );
+
+/* ---------------------------------------------------------------- 太阳光（唯一的直接光源）
+   故意不加 AmbientLight / HemisphereLight / environment：
+   关掉 GI 后阴影区必须是纯黑，才能证明探针场真的在提供间接光。                     */
+
+const sunDirWorld = new THREE.Vector3( ...CFG.SUN_POS ).sub( new THREE.Vector3( ...CFG.SUN_TARGET ) ).normalize();
+
+const sun = new THREE.DirectionalLight(
+	new THREE.Color( ...CFG.SUN_COLOR ),
+	CFG.SUN_INTENSITY
+);
+sun.position.set( ...CFG.SUN_POS );
+sun.target.position.set( ...CFG.SUN_TARGET );
+scene.add( sun );
+scene.add( sun.target );
+
+sun.castShadow = true;
+sun.shadow.mapSize.set( 2048, 2048 );
+sun.shadow.camera.left = - 8;
+sun.shadow.camera.right = 8;
+sun.shadow.camera.top = 8;
+sun.shadow.camera.bottom = - 8;
+sun.shadow.camera.near = 1;
+sun.shadow.camera.far = 32;
+sun.shadow.bias = - 0.0006;
+sun.shadow.normalBias = 0.02;
+sun.shadow.radius = 2.5;
+
+/* =====================================================================================
+   2. 场景网格（由 SCENE_BOXES 生成，与 compute 的 AABB 严格一致）
+   ===================================================================================== */
+
+const geo = new THREE.BoxGeometry( 1, 1, 1 );
+const meshes = [];
+
+// 材质在 GI 材质段创建（需要先有探针场节点），这里先占位
+let surfaceMaterials = null;
+
+function buildSceneMeshes() {
+
+	for ( let i = 0; i < BOX_COUNT; i ++ ) {
+
+		const b = boxes[ i ];
+		const size = new THREE.Vector3( b.max[ 0 ] - b.min[ 0 ], b.max[ 1 ] - b.min[ 1 ], b.max[ 2 ] - b.min[ 2 ] );
+		const center = new THREE.Vector3( ( b.max[ 0 ] + b.min[ 0 ] ) / 2, ( b.max[ 1 ] + b.min[ 1 ] ) / 2, ( b.max[ 2 ] + b.min[ 2 ] ) / 2 );
+
+		const mesh = new THREE.Mesh( geo, surfaceMaterials[ i ] );
+		mesh.position.copy( center );
+		mesh.scale.copy( size );
+		mesh.castShadow = true;
+		mesh.receiveShadow = true;
+		mesh.name = b.name;
+		mesh.userData.boxIndex = i;
+		scene.add( mesh );
+		meshes.push( mesh );
+
+	}
+
+}
+
+/* =====================================================================================
+   3. GPU 探针场存储（StorageBuffer，ping-pong 两个）
+   ===================================================================================== */
+
+const bufA = new THREE.StorageBufferAttribute( new Float32Array( NPROBE * 4 ), 4 );
+const bufB = new THREE.StorageBufferAttribute( new Float32Array( NPROBE * 4 ), 4 );
+
+// 注意：StorageBufferNode.toReadOnly() 是原地 setAccess()（不是 clone），
+// 所以读 / 写必须各自独立创建 storage() 节点（共享同一个 attribute / GPU buffer）。
+const fieldA_read = storage( bufA, 'vec4' ).toReadOnly();
+const fieldA_write = storage( bufA, 'vec4' );                      // 默认 readWrite
+const fieldB_read = storage( bufB, 'vec4' ).toReadOnly();
+const fieldB_write = storage( bufB, 'vec4' );
+
+// 最终场（材质读取）＝ 第 3 轮的结果（写入 B）
+const gpuFieldRead = fieldB_read;
+
+/* =====================================================================================
+   4. compute uniforms
+   —— 每个盒子 3 个 vec4 uniform（min / max / albedo），共 24 个。
+      JS 展开 slab 测试，因此不需要动态索引 uniform 数组。
+   ===================================================================================== */
+
+const uBMin = [], uBMax = [], uBAlb = [];
+for ( let i = 0; i < BOX_COUNT; i ++ ) {
+
+	uBMin.push( uniform( new THREE.Vector4() ) );
+	uBMax.push( uniform( new THREE.Vector4() ) );
+	uBAlb.push( uniform( new THREE.Vector4() ) );
+
+}
+
+const uSunDir = uniform( new THREE.Vector3().copy( sunDirWorld ) );
+const uSunCol = uniform( new THREE.Vector3(
+	CFG.SUN_COLOR[ 0 ] * CFG.SUN_INTENSITY,
+	CFG.SUN_COLOR[ 1 ] * CFG.SUN_INTENSITY,
+	CFG.SUN_COLOR[ 2 ] * CFG.SUN_INTENSITY
+) );
+const uSkyUp = uniform( new THREE.Vector3( ...CFG.SKY_UP ).multiplyScalar( CFG.SKY_INTENSITY ) );
+const uSkyDn = uniform( new THREE.Vector3( ...CFG.SKY_DOWN ).multiplyScalar( CFG.SKY_INTENSITY ) );
+
+// 材质侧：GI 开关 + 增益
+const uGIOn = uniform( 0.0 );
+const uGIGain = uniform( CFG.GI_GAIN );
+
+function syncBoxUniforms() {
+
+	for ( let i = 0; i < BOX_COUNT; i ++ ) {
+
+		const b = boxes[ i ];
+		uBMin[ i ].value.set( b.min[ 0 ], b.min[ 1 ], b.min[ 2 ], 0 );
+		uBMax[ i ].value.set( b.max[ 0 ], b.max[ 1 ], b.max[ 2 ], 0 );
+		uBAlb[ i ].value.set( b.albedo[ 0 ], b.albedo[ 1 ], b.albedo[ 2 ], 0 );
+
+	}
+
+}
+
+/* =====================================================================================
+   5. TSL：slab 求交 + 天空 + 三线性探针采样
+   ===================================================================================== */
+
+const TINY = vec3( 1e-7, 1e-7, 1e-7 );
+const BIG = float( 1e9 );
+
+/** 最近命中：JS 展开 BOX_COUNT 次 AABB slab 测试（无动态索引，代码静态展开） */
+function buildClosestHit( ro, rd ) {
+
+	const inv = vec3( 1, 1, 1 ).div( rd.add( TINY ) );
+
+	const tBest = BIG.toVar( 'tBest' );
+	const nBest = vec3( 0.0, 1.0, 0.0 ).toVar( 'nBest' );
+	const aBest = vec3( 0.0 ).toVar( 'aBest' );
+
+	for ( let i = 0; i < BOX_COUNT; i ++ ) {
+
+		const bmin = uBMin[ i ].xyz;
+		const bmax = uBMax[ i ].xyz;
+		const alb = uBAlb[ i ].xyz;
+
+		const t0 = bmin.sub( ro ).mul( inv );
+		const t1 = bmax.sub( ro ).mul( inv );
+		const lo = min( t0, t1 );
+		const hi = max( t0, t1 );
+		const tNear = max( max( lo.x, lo.y ), lo.z );
+		const tFar = min( min( hi.x, hi.y ), hi.z );
+
+		const ok = tFar.greaterThanEqual( max( tNear, 0.0 ) ).and( tFar.greaterThan( 0.0 ) );
+		const tHit = select( ok, select( tNear.greaterThan( 0.0 ), tNear, tFar ), BIG );
+
+		const closer = tHit.lessThan( tBest );
+
+		// 命中的盒面法线 = 命中点相对盒中心、按半尺寸归一化后最大分量的轴向
+		const hp = ro.add( rd.mul( tHit ) );
+		const cen = bmin.add( bmax ).mul( 0.5 );
+		const half = max( bmax.sub( bmin ).mul( 0.5 ), vec3( 1e-4, 1e-4, 1e-4 ) );
+		const q = hp.sub( cen ).div( half );
+		const aq = abs( q );
+		const mx = max( max( aq.x, aq.y ), aq.z );
+		const nrm = vec3(
+			select( aq.x.equal( mx ), sign( q.x ), float( 0.0 ) ),
+			select( aq.y.equal( mx ), sign( q.y ), float( 0.0 ) ),
+			select( aq.z.equal( mx ), sign( q.z ), float( 0.0 ) )
+		);
+
+		tBest.assign( select( closer, tHit, tBest ) );
+		nBest.assign( select( closer, nrm, nBest ) );
+		aBest.assign( select( closer, alb, aBest ) );
+
+	}
+
+	return { t: tBest, n: nBest, alb: aBest };
+
+}
+
+/** 阴影遮挡：朝太阳方向做一次任意命中测试，返回 0/1 */
+function buildOccluded( ro, rd ) {
+
+	const inv = vec3( 1, 1, 1 ).div( rd.add( TINY ) );
+	const occ = float( 0.0 ).toVar( 'occ' );
+
+	for ( let i = 0; i < BOX_COUNT; i ++ ) {
+
+		const bmin = uBMin[ i ].xyz;
+		const bmax = uBMax[ i ].xyz;
+
+		const t0 = bmin.sub( ro ).mul( inv );
+		const t1 = bmax.sub( ro ).mul( inv );
+		const lo = min( t0, t1 );
+		const hi = max( t0, t1 );
+		const tNear = max( max( lo.x, lo.y ), lo.z );
+		const tFar = min( min( hi.x, hi.y ), hi.z );
+
+		const ok = tFar.greaterThanEqual( max( tNear, 1e-4 ) ).and( tFar.greaterThan( 1e-4 ) );
+		occ.assign( max( occ, select( ok, float( 1.0 ), float( 0.0 ) ) ) );
+
+	}
+
+	return occ;
+
+}
+
+/** 三线性采样探针场（返回 vec4 flux）；p 为世界坐标节点 */
+function buildSampleFlux( field, p ) {
+
+	const g = vec3(
+		p.x.sub( CFG.PROBE_MIN[ 0 ] ).div( PROBE_STEP[ 0 ] ),
+		p.y.sub( CFG.PROBE_MIN[ 1 ] ).div( PROBE_STEP[ 1 ] ),
+		p.z.sub( CFG.PROBE_MIN[ 2 ] ).div( PROBE_STEP[ 2 ] )
+	);
+
+	const gc = clamp( g, vec3( 0.0 ), vec3( CFG.GX - 1, CFG.GY - 1, CFG.GZ - 1 ) );
+	const f = gc.sub( floor( gc ) ).toVar( 'f' );
+
+	const ix = min( int( floor( gc.x ) ), CFG.GX - 2 );
+	const iy = min( int( floor( gc.y ) ), CFG.GY - 2 );
+	const iz = min( int( floor( gc.z ) ), CFG.GZ - 2 );
+
+	const SX = CFG.GX;
+	const SXY = CFG.GX * CFG.GY;
+
+	const i000 = ix.add( iy.mul( SX ) ).add( iz.mul( SXY ) );
+	const i100 = i000.add( 1 );
+	const i010 = i000.add( SX );
+	const i110 = i010.add( 1 );
+	const i001 = i000.add( SXY );
+	const i101 = i001.add( 1 );
+	const i011 = i001.add( SX );
+	const i111 = i011.add( 1 );
+
+	const c000 = field.element( i000 ).xyz;
+	const c100 = field.element( i100 ).xyz;
+	const c010 = field.element( i010 ).xyz;
+	const c110 = field.element( i110 ).xyz;
+	const c001 = field.element( i001 ).xyz;
+	const c101 = field.element( i101 ).xyz;
+	const c011 = field.element( i011 ).xyz;
+	const c111 = field.element( i111 ).xyz;
+
+	const c00 = mix( c000, c100, f.x );
+	const c10 = mix( c010, c110, f.x );
+	const c01 = mix( c001, c101, f.x );
+	const c11 = mix( c011, c111, f.x );
+
+	const c0 = mix( c00, c10, f.y );
+	const c1 = mix( c01, c11, f.y );
+
+	return mix( c0, c1, f.z ).toVar( 'sampFlux' );
+
+}
+
+/* =====================================================================================
+   6. compute kernel
+   ------------------------------------------------------------------------------------
+   每个线程 = 1 个探针：
+     for dir in 128 fibonacci 全球方向:
+         slab-raycast 场景 → 命中盒 (t, n, albedo)
+         L_direct = albedo/π · (sunColor · max(n·sunDir,0) · shadow)
+         L_indirect = albedo/π · E_prev(命中点)      ← 读上一轮探针场（三线性）
+         L = hit ? L_direct + L_indirect : skyColor(dir)
+         flux += L · 4π/N
+     写回 flux（w 通道放原始样本权重，便于调试）
+   ===================================================================================== */
+
+function buildComputeKernel( inField, outField ) {
+
+	return Fn( () => {
+
+		const pid = int( instanceIndex );
+
+		const ix = pid.mod( CFG.GX );
+		const iy = pid.div( CFG.GX ).mod( CFG.GY );
+		const iz = pid.div( CFG.GX * CFG.GY );
+
+		const wp = vec3(
+			float( ix ).mul( PROBE_STEP[ 0 ] ).add( CFG.PROBE_MIN[ 0 ] ),
+			float( iy ).mul( PROBE_STEP[ 1 ] ).add( CFG.PROBE_MIN[ 1 ] ),
+			float( iz ).mul( PROBE_STEP[ 2 ] ).add( CFG.PROBE_MIN[ 2 ] )
+		);
+
+		// 上一轮场在该探针点处的入射辐照度 E = flux / 4（均匀环境时 E = π·L 精确成立）
+		const prevE = buildSampleFlux( inField, wp ).mul( 0.25 );
+
+		const flux = vec3( 0.0 ).toVar( 'flux' );
+		const wgt = float( 4.0 * Math.PI / CFG.NUM_DIRS );
+		const invPi = float( 1.0 / Math.PI );
+
+		Loop( CFG.NUM_DIRS, ( { i } ) => {
+
+			// fibonacci 球面方向
+			const fi = float( i ).add( 0.5 );
+			const yy = float( 1.0 ).sub( fi.mul( 2.0 / CFG.NUM_DIRS ) );
+			const rr = sqrt( max( float( 1.0 ).sub( yy.mul( yy ) ), float( 0.0 ) ) );
+			const phi = fi.mul( GOLDEN_ANGLE );
+			const dir = vec3( cos( phi ).mul( rr ), yy, sin( phi ).mul( rr ) );
+
+			const hit = buildClosestHit( wp, dir );
+			const dist = hit.t;
+			const seesSurface = dist.lessThan( 1e8 ).and( dist.greaterThan( CFG.MIN_HIT_T ) );
+
+			// 直射 + 太阳遮挡（AABB 阴影射线）
+			const ndl = max( dot( hit.n, uSunDir ), float( 0.0 ) );
+			const hp = wp.add( dir.mul( dist ) );
+			const occ = buildOccluded( hp.add( hit.n.mul( 0.03 ) ), uSunDir );
+			const sunE = uSunCol.mul( ndl ).mul( occ.oneMinus() );
+
+			// 表面 outgoing radiance = albedo/π · (E_direct + E_indirect_prev)
+			const surfL = hit.alb.mul( sunE.add( prevE ) ).mul( invPi );
+
+			// 未命中 → 天空
+			const skyL = mix( uSkyDn, uSkyUp, yy.mul( 0.5 ).add( 0.5 ).clamp() );
+
+			const Li = select( seesSurface, surfL, skyL );
+			flux.addAssign( Li.mul( wgt ) );
+
+		} );
+
+		outField.element( pid ).assign( vec4( flux, 1.0 ) );
+
+	} )();   // ← Fn(...) 必须立即调用，返回值才是真正的节点
+
+}
+
+const kernelAB = buildComputeKernel( fieldA_read, fieldB_write ).compute( NPROBE, [ CFG.WG_SIZE ] );
+const kernelBA = buildComputeKernel( fieldB_read, fieldA_write ).compute( NPROBE, [ CFG.WG_SIZE ] );
+
+/** 把探针场清零（保证每次 bake 都是确定性的「直接光 + 2 次间接反弹」） */
+function buildResetKernel( outField ) {
+
+	return Fn( () => {
+
+		outField.element( int( instanceIndex ) ).assign( vec4( 0.0, 0.0, 0.0, 0.0 ) );
+
+	} )().compute( NPROBE, [ CFG.WG_SIZE ] );
+
+}
+
+const kernelResetA = buildResetKernel( fieldA_write );
+const kernelResetB = buildResetKernel( fieldB_write );
+
+/* =====================================================================================
+   7. 材质：在 MeshStandardNodeMaterial 的 indirect diffuse 里叠加探针场 GI
+   ------------------------------------------------------------------------------------
+   - 用 PhysicalLightingModel 子类 override indirectDiffuse，拿到 builder.context.reflectedLight
+   - 采样位置 = positionWorld + normalWorld·0.05（避免正好落在边界上）
+   - L_out = albedo/π · E_gi，E_gi = flux/4（Lambert 能量守恒，对均匀环境精确）
+   ===================================================================================== */
+
+const giSamplePos = positionWorld.add( normalWorld.mul( 0.05 ) );
+const giFlux = buildSampleFlux( gpuFieldRead, giSamplePos );
+const giIrradiance = giFlux.mul( 0.25 ).mul( uGIGain );
+
+/** 调试开关：把 GI 辐照度当作 emissive 直接加到像素上（0 = 关闭）。
+    用来把「数据链路」和「LightingModel 注入」两类问题分开定位。 */
+const uDebugGI = uniform( 0.0 );
+
+let giLightingModelCalls = 0;
+
+class GILightingModel extends THREE.PhysicalLightingModel {
+
+	indirectDiffuse( builder ) {
+
+		super.indirectDiffuse( builder );
+
+		giLightingModelCalls ++;
+		if ( giLightingModelCalls === 1 ) console.log( '[proto-gi] GILightingModel.indirectDiffuse attached (first material)' );
+
+		const { reflectedLight } = builder.context;
+		// Lambert BRDF 已经包含 1/π，返回 vec3；外面再包一层 vec4 是为了与 reflectedLight.indirectDiffuse（vec4）相加
+		const lambert = BRDF_Lambert( { diffuseColor: diffuseContribution } );
+
+		reflectedLight.indirectDiffuse.addAssign(
+			vec4( lambert.mul( giIrradiance ).mul( uGIOn ), 0.0 )
+		);
+
+	}
+
+}
+
+/** 用子类（而不是覆盖实例方法）确保 setupLightingModel 一定进原型链 */
+class GIMaterial extends THREE.MeshStandardNodeMaterial {
+
+	setupLightingModel() {
+
+		return new GILightingModel();
+
+	}
+
+}
+
+surfaceMaterials = boxes.map( ( b ) => {
+
+	const mat = new GIMaterial( {
+		color: new THREE.Color( b.color ),
+		roughness: 0.88,
+		metalness: 0.0
+	} );
+	mat.emissiveNode = giIrradiance.mul( uDebugGI ).mul( 0.25 ); // 默认 0，不影响正常输出
+	return mat;
+
+} );
+
+buildSceneMeshes();
+
+/* =====================================================================================
+   8. 烘焙（3 轮 dispatch）+ 计时 + 回读
+   ===================================================================================== */
+
+const stats = {
+	bakeCalls: 0,
+	lastSubmitMs: null,
+	lastGpuMs: null,
+	lastReadbackMs: null,
+	lastProbeAvg: null,
+	lastProbeMax: null,
+	timestampMs: null,
+	history: []
+};
+
+const envInfo = {
+	ua: navigator.userAgent,
+	canvas: [ innerWidth, innerHeight ],
+	probeGrid: [ CFG.GX, CFG.GY, CFG.GZ ],
+	probes: NPROBE,
+	dirs: CFG.NUM_DIRS,
+	rings: CFG.BOUNCE_ROUNDS,
+	boxes: BOX_COUNT,
+	timestampQuery: null
+};
+
+const sleepFrames = ( n = 1 ) => new Promise( ( res ) => {
+
+	let k = n;
+	const step = () => ( -- k <= 0 ? res() : requestAnimationFrame( step ) );
+	requestAnimationFrame( step );
+
+} );
+
+async function bake() {
+
+	syncBoxUniforms();
+	renderOnce();       // 让 mesh 变换 / uniform 先落一帧，再 dispatch
+
+	const dev = renderer.backend?.device;
+
+	// --- (0) 清空 ping-pong 缓冲，保证结果确定（固定 3 轮 = 直接光 + 2 次间接反弹）
+	await renderer.computeAsync( kernelResetA );
+	await renderer.computeAsync( kernelResetB );
+
+	// --- (1) 纯 CPU 提交耗时
+	let t0 = performance.now();
+	await renderer.computeAsync( kernelAB );
+	await renderer.computeAsync( kernelBA );
+	await renderer.computeAsync( kernelAB );
+	stats.lastSubmitMs = performance.now() - t0;
+
+	// --- (2) GPU 完成时间（queue.onSubmittedWorkDone 前一直计时）
+	if ( dev?.queue?.onSubmittedWorkDone ) {
+
+		t0 = performance.now();
+		await dev.queue.onSubmittedWorkDone();
+		stats.lastGpuMs = performance.now() - t0;
+		// 说明：包含"从提交到 GPU 空闲"的端到端时间，用于近似 kernel 执行成本
+
+	}
+
+	// --- (3) GPU timestamp（设备支持 timestamp-query 时可读真实 GPU 时间）
+	if ( renderer.backend?.trackTimestamp === true ) {
+
+		try {
+
+			await renderer.resolveTimestampsAsync( 'compute' );
+			envInfo.timestampQuery = 'supported';
+			const ts = renderer.info.compute.timestamp;
+			envInfo.timestampResult = typeof ts === 'number' ? ts.toFixed( 3 ) + ' ms' : String( ts );
+			LOG( 'gpu timestamp(compute pass) =', ts, 'ms' );
+
+		} catch ( e ) {
+
+			envInfo.timestampQuery = 'error: ' + e.message;
+
+		}
+
+	} else {
+
+		envInfo.timestampQuery = 'unsupported (no timestamp-query feature)';
+
+	}
+
+	// --- (4) 回读最终场（同时强制 GPU 同步），统计能量
+	t0 = performance.now();
+	const ab = await renderer.getArrayBufferAsync( bufB );
+	stats.lastReadbackMs = performance.now() - t0;
+
+	const f = new Float32Array( ab );
+	let sum = 0, mx = 0;
+	for ( let i = 0; i < NPROBE; i ++ ) {
+
+		const lum = ( f[ i * 4 ] + f[ i * 4 + 1 ] + f[ i * 4 + 2 ] ) / 3;
+		sum += lum;
+		if ( lum > mx ) mx = lum;
+
+	}
+
+	stats.lastProbeAvg = +( sum / NPROBE ).toFixed( 4 );
+	stats.lastProbeMax = + mx.toFixed( 4 );
+	stats.bakeCalls ++;
+	stats.history.push( {
+		call: stats.bakeCalls,
+		submitMs: + stats.lastSubmitMs.toFixed( 2 ),
+		gpuMs: stats.lastGpuMs === null ? null : + stats.lastGpuMs.toFixed( 2 ),
+		readbackMs: + stats.lastReadbackMs.toFixed( 2 ),
+		probeAvg: stats.lastProbeAvg,
+		probeMax: stats.lastProbeMax
+	} );
+
+	LOG( `bake#${stats.bakeCalls} submit=${stats.lastSubmitMs.toFixed( 2 )}ms`,
+		stats.lastGpuMs === null ? '' : `gpu=${stats.lastGpuMs.toFixed( 2 )}ms`,
+		`readback=${stats.lastReadbackMs.toFixed( 2 )}ms`,
+		`probeFlux avg=${stats.lastProbeAvg} max=${stats.lastProbeMax}` );
+
+	needsRender = true;
+	updateHUD();
+
+}
+
+/* =====================================================================================
+   9. 渲染循环 / HUD / 交互
+   ===================================================================================== */
+
+let needsRender = true;
+
+function renderOnce() {
+
+	renderer.render( scene, camera );
+	needsRender = false;
+
+}
+
+renderer.setAnimationLoop( () => {
+
+	if ( needsRender ) renderOnce();
+
+} );
+
+addEventListener( 'resize', () => {
+
+	camera.aspect = innerWidth / innerHeight;
+	camera.updateProjectionMatrix();
+	renderer.setSize( innerWidth, innerHeight );
+	needsRender = true;
+
+} );
+
+function updateHUD() {
+
+	const fms = ( v ) => ( v === null || v === undefined ? '—' : v.toFixed( 2 ) + ' ms' );
+
+	hudEl.innerHTML = ''
+		+ `<b>three r187 · WebGPU Compute GI Probes</b>\n`
+		+ `<span class="dim">probe grid</span>   ${CFG.GX} × ${CFG.GY} × ${CFG.GZ} = <b>${NPROBE}</b>\n`
+		+ `<span class="dim">dirs/probe</span>   ${CFG.NUM_DIRS}  <span class="dim">(fibonacci sphere)</span>\n`
+		+ `<span class="dim">scene AABBs</span>  ${BOX_COUNT}  <span class="dim">(slab raycast, JS-unrolled)</span>\n`
+		+ `<span class="dim">dispatch</span>     ${CFG.BOUNCE_ROUNDS} passes  A→B→A→B  <span class="dim">(2 indirect bounces)</span>\n`
+		+ `<span class="dim">submit(cpu)</span>  ${fms( stats.lastSubmitMs )}  <span class="dim">for 3 dispatches</span>\n`
+		+ `<span class="dim">gpu fenced</span>   ${fms( stats.lastGpuMs )}\n`
+		+ `<span class="dim">readback</span>     ${fms( stats.lastReadbackMs )}\n`
+		+ `<span class="dim">probe flux</span>   avg ${stats.lastProbeAvg ?? '—'}  max ${stats.lastProbeMax ?? '—'}\n`
+		+ `<span class="dim">timestamp-q</span>  ${envInfo.timestampQuery ?? '—'}`
+		+ `  <span class="dim">gpu-ts</span> ${stats.timestampMs !== null && stats.timestampMs !== undefined ? stats.timestampMs.toFixed( 2 ) + ' ms' : '—'}\n`
+		+ `\n<span class="dim">GI</span>           ${uGIOn.value > 0.5 ? '<span class="ok">ON</span>' : '<span class="bad">OFF</span>'}`
+		+ `   <span class="dim">box-A moved</span> ${boxMoved ? '<span class="warn">YES</span>' : 'no'}\n`;
+
+}
+
+const btnGI = document.getElementById( 'btnGI' );
+const btnMove = document.getElementById( 'btnMove' );
+const btnBake = document.getElementById( 'btnBake' );
+
+function setGI( on ) {
+
+	uGIOn.value = on ? 1 : 0;
+	btnGI.textContent = 'GI: ' + ( on ? 'ON' : 'OFF' );
+	btnGI.classList.toggle( 'on', !! on );
+	needsRender = true;
+	LOG( 'GI', on ? 'ON' : 'OFF' );
+	updateHUD();
+
+}
+
+async function moveBoxA( mode ) {
+
+	// mode: undefined/'' = 切换；'move' = 一定移走；'reset' = 一定复原
+	if ( mode === 'reset' ) boxMoved = false;
+	else if ( mode === 'move' ) boxMoved = true;
+	else boxMoved = ! boxMoved;
+
+	const src = boxMoved ? MOVE_A : SCENE_BOXES[ 5 ];
+	boxes[ 5 ].min = src.min.slice();
+	boxes[ 5 ].max = src.max.slice();
+
+	// 同步 mesh
+	const m = meshes[ 5 ];
+	m.position.set(
+		( boxes[ 5 ].max[ 0 ] + boxes[ 5 ].min[ 0 ] ) / 2,
+		( boxes[ 5 ].max[ 1 ] + boxes[ 5 ].min[ 1 ] ) / 2,
+		( boxes[ 5 ].max[ 2 ] + boxes[ 5 ].min[ 2 ] ) / 2
+	);
+	m.scale.set(
+		boxes[ 5 ].max[ 0 ] - boxes[ 5 ].min[ 0 ],
+		boxes[ 5 ].max[ 1 ] - boxes[ 5 ].min[ 1 ],
+		boxes[ 5 ].max[ 2 ] - boxes[ 5 ].min[ 2 ]
+	);
+
+	LOG( 'move box-A →', boxMoved ? 'RIGHT' : 'LEFT', JSON.stringify( boxes[ 5 ].min ), JSON.stringify( boxes[ 5 ].max ) );
+
+	await bake();
+
+}
+
+btnGI.addEventListener( 'click', () => setGI( uGIOn.value < 0.5 ) );
+btnMove.addEventListener( 'click', () => moveBoxA() );
+btnBake.addEventListener( 'click', () => bake() );
+
+/* =====================================================================================
+   10. 自动化接口（供 proto_gi.mjs 驱动）
+   ===================================================================================== */
+
+window.__api = {
+	setGI,
+	/** 调试：把 GI 辐照度作为 emissive 直接显示（验证 storage buffer 数据链路）。
+	    开启时同时关掉方向光，于是画面 = 纯探针场辐照度分布。 */
+	setDebugGI( on ) {
+
+		uDebugGI.value = on ? 1 : 0;
+		sun.intensity = on ? 0.0 : CFG.SUN_INTENSITY;
+		needsRender = true;
+		LOG( 'debugGI', on ? 'ON (direct light off, emitting field only)' : 'OFF' );
+
+	},
+	moveBoxA,
+	async rebake() { await bake(); },
+	async bench( n = 5 ) {
+
+		const dev = renderer.backend?.device;
+		const runs = [];
+
+		for ( let i = 0; i < n; i ++ ) {
+
+			const t0 = performance.now();
+			await renderer.computeAsync( kernelAB );
+			await renderer.computeAsync( kernelBA );
+			await renderer.computeAsync( kernelAB );
+			const t1 = performance.now();
+			if ( dev?.queue?.onSubmittedWorkDone ) await dev.queue.onSubmittedWorkDone();
+			const t2 = performance.now();
+
+			runs.push( { submitMs: + ( t1 - t0 ).toFixed( 2 ), fenceMs: + ( t2 - t0 ).toFixed( 2 ) } );
+
+		}
+
+		const fence = runs.map( ( r ) => r.fenceMs ).sort( ( a, b ) => a - b );
+		const submit = runs.map( ( r ) => r.submitMs ).sort( ( a, b ) => a - b );
+		stats.bench = {
+			runs,
+			fenceMin: fence[ 0 ],
+			fenceMedian: fence[ Math.floor( fence.length / 2 ) ],
+			submitMedian: submit[ Math.floor( submit.length / 2 ) ]
+		};
+
+		LOG( 'bench(3 dispatches ×' + n + ') fence median=' + stats.bench.fenceMedian.toFixed( 2 ) + 'ms',
+			'min=' + stats.bench.fenceMin.toFixed( 2 ) + 'ms',
+			'submit median=' + stats.bench.submitMedian.toFixed( 2 ) + 'ms' );
+
+		// 单独测一次 GPU timestamp（Three 的 compute timestamp pool），不混入 fence 计时
+		stats.timestampMs = null;
+		try {
+
+			await renderer.computeAsync( kernelAB );
+			await renderer.computeAsync( kernelBA );
+			await renderer.computeAsync( kernelAB );
+			await renderer.resolveTimestampsAsync( 'compute' );
+			const ts = renderer.info.compute.timestamp;
+			if ( typeof ts === 'number' && ts > 0 ) stats.timestampMs = + ts.toFixed( 3 );
+			LOG( 'GPU timestamp (3 dispatches) =', stats.timestampMs, 'ms' );
+
+		} catch ( e ) {
+
+			LOG( 'GPU timestamp unavailable:', e.message );
+
+		}
+
+		updateHUD();
+		return stats.bench;
+
+	},
+	stats: () => stats,
+	report: () => REPORT(),
+
+	// 离屏渲染 + GPU 回读，用数值量化「开/关 GI 的明暗差」（线性亮度，便于对比）
+	measure: async () => {
+
+		if ( measRT === null ) {
+
+			measRT = new THREE.RenderTarget( 320, 180, { type: THREE.FloatType, depthBuffer: true } );
+			measRT.texture.colorSpace = THREE.NoColorSpace;
+
+		}
+
+		const prevTarget = renderer.getRenderTarget();
+		renderer.setRenderTarget( measRT );
+		renderer.render( scene, camera );
+		renderer.setRenderTarget( prevTarget );
+		needsRender = true;
+
+		const w = 320, h = 180;
+		const px = await renderer.readRenderTargetPixelsAsync( measRT, 0, 0, w, h );
+		const n = w * h;
+		let sum = 0, dark = 0, mx = 0;
+		const lum = new Float32Array( n );
+		for ( let i = 0; i < n; i ++ ) {
+
+			const l = 0.2126 * px[ i * 4 ] + 0.7152 * px[ i * 4 + 1 ] + 0.0722 * px[ i * 4 + 2 ];
+			lum[ i ] = l;
+			sum += l;
+			if ( l < 0.02 ) dark ++;
+			if ( l > mx ) mx = l;
+
+		}
+
+		// 分区域均值（3×3 网格，便于看出哪块被照亮）
+		const grid = [];
+		for ( let gy = 0; gy < 3; gy ++ ) for ( let gx = 0; gx < 3; gx ++ ) {
+
+			let s = 0, c = 0;
+			for ( let y = gy * h / 3 | 0; y < ( gy + 1 ) * h / 3 | 0; y ++ ) for ( let x = gx * w / 3 | 0; x < ( gx + 1 ) * w / 3 | 0; x ++ ) { s += lum[ y * w + x ]; c ++; }
+			grid.push( + ( s / c ).toFixed( 4 ) );
+
+		}
+
+		return {
+			avg: + ( sum / n ).toFixed( 5 ),
+			darkRatio: + ( dark / n ).toFixed( 4 ),
+			maxLum: + mx.toFixed( 4 ),
+			grid9: grid,
+			gi: uGIOn.value > 0.5,
+			boxMoved
+		};
+
+	},
+
+	boxes: () => boxes.map( ( b ) => ( { name: b.name, min: b.min, max: b.max } ) ),
+	readField: async () => {
+
+		const ab = await renderer.getArrayBufferAsync( bufB );
+		return Array.from( new Float32Array( ab ) ).slice( 0, 32 );
+
+	},
+	sampleGI: async ( x, y, z ) => {
+
+		// CPU 侧三线性采样（用于自检 / 报告）
+		const ab = await renderer.getArrayBufferAsync( bufB );
+		const f = new Float32Array( ab );
+		const g = [ ( x - CFG.PROBE_MIN[ 0 ] ) / PROBE_STEP[ 0 ], ( y - CFG.PROBE_MIN[ 1 ] ) / PROBE_STEP[ 1 ], ( z - CFG.PROBE_MIN[ 2 ] ) / PROBE_STEP[ 2 ] ];
+		const i0 = g.map( ( v, k ) => Math.min( Math.max( Math.floor( v ), 0 ), [ CFG.GX, CFG.GY, CFG.GZ ][ k ] - 2 ) );
+		const fr = g.map( ( v, k ) => Math.min( Math.max( v - Math.floor( v ), 0 ), 1 ) );
+		const SX = CFG.GX, SXY = CFG.GX * CFG.GY;
+		const idx = ( a, b, c ) => ( a + b * SX + c * SXY ) * 4;
+		const get = ( a, b, c ) => { const o = idx( a, b, c ); return [ f[ o ], f[ o + 1 ], f[ o + 2 ] ]; };
+		const l = ( p, q, t ) => p.map( ( v, k ) => v + ( q[ k ] - v ) * t );
+		const [ x0, y0, z0 ] = i0, [ tx, ty, tz ] = fr;
+		const c00 = l( get( x0, y0, z0 ), get( x0 + 1, y0, z0 ), tx );
+		const c10 = l( get( x0, y0 + 1, z0 ), get( x0 + 1, y0 + 1, z0 ), tx );
+		const c01 = l( get( x0, y0, z0 + 1 ), get( x0 + 1, y0, z0 + 1 ), tx );
+		const c11 = l( get( x0, y0 + 1, z0 + 1 ), get( x0 + 1, y0 + 1, z0 + 1 ), tx );
+		const c0 = l( c00, c10, ty ), c1 = l( c01, c11, ty );
+		return { flux: l( c0, c1, tz ) };
+
+	}
+};
+
+window.__result = REPORT;
+
+/* =====================================================================================
+   11. 启动：先无 GI 截图 → 开 GI → 移动重烘
+   ===================================================================================== */
+
+resetBoxes();
+syncBoxUniforms();
+setGI( false );
+
+updateHUD();
+
+// 第 1 次烘焙：包含首次 compute pipeline 编译（GLSL→WGSL→pipeline），耗时单独记录
+await bake();
+stats.compileMs = stats.lastGpuMs;
+
+// 预热后连续烘焙取稳定值（纯 kernel 执行，含提交与 GPU 围栏）
+await window.__api.bench( 5 );
+
+// 再烘一次，确保屏幕上的场来自稳定的最后一次 dispatch 链
+await bake();
+
+await sleepFrames( 2 );
+renderOnce();
+await sleepFrames( 2 );
+
+LOG( 'ready', `probes=${NPROBE}`, `dirs=${CFG.NUM_DIRS}`, `passes=${CFG.BOUNCE_ROUNDS}` );
+
+window.__result = REPORT();
+window.__ready = true;
+window.__done = true;
+
+</script>
+</body>
+</html>
