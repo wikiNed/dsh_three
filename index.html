@@ -1,0 +1,3899 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>Afternoon Light — Procedural Interior / three.js</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<style>
+  :root { color-scheme: dark; }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #05060a; }
+  #app { position: fixed; inset: 0; }
+  #app canvas { display: block; width: 100%; height: 100%; }
+
+  #loader {
+    position: fixed; inset: 0; z-index: 20;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 22px; background: #05060a;
+    font-family: ui-monospace, "SFMono-Regular", "Cascadia Mono", Menlo, Consolas, monospace;
+    transition: opacity 1.1s cubic-bezier(.4,0,.2,1), visibility 1.1s;
+  }
+  #loader.done { opacity: 0; visibility: hidden; }
+  #loader .brand {
+    font-size: 10px; letter-spacing: .52em; text-transform: uppercase;
+    color: #8b8377; padding-left: .52em;
+  }
+  #bar { position: relative; width: min(300px, 58vw); height: 1px; background: #171a20; overflow: hidden; }
+  #bar i { position: absolute; top: 0; bottom: 0; left: 0; width: 0%; background: linear-gradient(90deg,#6d5b44,#e6c79a); transition: width .4s ease; }
+  #stage { font-size: 10px; letter-spacing: .16em; color: #4b4a46; text-transform: lowercase; min-height: 1em; }
+
+  #hint {
+    position: fixed; left: 20px; bottom: 16px; z-index: 5;
+    font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+    font-size: 9px; letter-spacing: .22em; text-transform: uppercase;
+    color: rgba(214, 206, 192, .32); pointer-events: none; user-select: none;
+    transition: opacity .6s ease;
+  }
+  #hint.hidden { opacity: 0; }
+  #fps {
+    position: fixed; right: 20px; bottom: 16px; z-index: 5;
+    font-family: ui-monospace, Menlo, Consolas, monospace;
+    font-size: 9px; letter-spacing: .14em; color: rgba(214, 206, 192, .2);
+    pointer-events: none; user-select: none;
+  }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<div id="loader">
+  <div class="brand">Afternoon Light</div>
+  <div id="bar"><i></i></div>
+  <div id="stage">booting</div>
+</div>
+<div id="hint">drag to orbit · wheel to zoom · right-drag to pan · press h to hide</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+
+<script type="module">
+/* =====================================================================
+   0.  IMPORTS
+   ===================================================================== */
+import * as THREE from 'three';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { BokehPass } from 'three/addons/postprocessing/BokehPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { Pass, FullScreenQuad } from 'three/addons/postprocessing/Pass.js';
+import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+/* =====================================================================
+   1.  MATH / NOISE  —  所有噪声都是"可平铺"的，这是无缝贴图的核心
+   ===================================================================== */
+
+const clamp  = (x, a, b) => (x < a ? a : x > b ? b : x);
+const lerp   = (a, b, t) => a + (b - a) * t;
+const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+
+/** 整数哈希 → [0,1)，用 Math.imul 保证 32 位一致性 */
+function hashInt(x, y, seed) {
+  let h = Math.imul(x | 0, 374761393) ^ Math.imul(y | 0, 668265263) ^ Math.imul(seed | 0, 1442695041);
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  h ^= h >>> 16;
+  return (h >>> 0) / 4294967296;
+}
+
+/**
+ * 周期性 value noise。
+ * 格点坐标对 period 取模 —— 于是 u∈[0,1) 映射到 x∈[0,period) 时天然首尾相接，
+ * 贴图左右/上下边缘完全连续，不会出现接缝。
+ */
+function vnoise(x, y, period, seed) {
+  const xi = Math.floor(x), yi = Math.floor(y);
+  const xf = x - xi, yf = y - yi;
+  const ux = xf * xf * (3 - 2 * xf);
+  const uy = yf * yf * (3 - 2 * yf);
+  const x0 = ((xi % period) + period) % period;
+  const y0 = ((yi % period) + period) % period;
+  const x1 = (x0 + 1) % period;
+  const y1 = (y0 + 1) % period;
+  const a = hashInt(x0, y0, seed);
+  const b = hashInt(x1, y0, seed);
+  const c = hashInt(x0, y1, seed);
+  const d = hashInt(x1, y1, seed);
+  return lerp(lerp(a, b, ux), lerp(c, d, ux), uy);
+}
+
+/** 可平铺 fBm：u,v ∈ [0,1) */
+function fbm(u, v, baseFreq, octaves, gain, seed) {
+  let f = baseFreq, amp = 1, sum = 0, norm = 0;
+  for (let i = 0; i < octaves; i++) {
+    sum += amp * vnoise(u * f, v * f, f, seed + i * 131);
+    norm += amp;
+    amp *= gain;
+    f *= 2;
+  }
+  return sum / norm;
+}
+
+/** 一个可复现的伪随机序列（用于家具摆放、书本颜色等） */
+function makeRandom(seed) {
+  let s = (seed >>> 0) || 1;
+  return function () {
+    s ^= s << 13; s >>>= 0;
+    s ^= s >>> 17;
+    s ^= s << 5;  s >>>= 0;
+    return s / 4294967296;
+  };
+}
+const rand = makeRandom(0x9e3779b9);
+const rrange = (a, b) => a + (b - a) * rand();
+
+/* =====================================================================
+   2.  CANVAS 纹理工厂
+   ===================================================================== */
+
+const MAX_ANISO = 8;
+let aniso = MAX_ANISO;
+
+function makeCanvas(w, h) {
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h === undefined ? w : h;
+  return c;
+}
+
+function ctx2d(canvas) {
+  return canvas.getContext('2d', { willReadFrequently: true });
+}
+
+function canvasFromRGBA(data, size) {
+  const c = makeCanvas(size);
+  ctx2d(c).putImageData(new ImageData(data, size, size), 0, 0);
+  return c;
+}
+
+/**
+ * 逐像素采样 → 打包成 albedo / roughness / AO 三组 RGBA 数据 + 高度场。
+ * sample(u, v, out) 直接写 out.r/g/b（0-255）、out.rough、out.ao、out.h（0-1）
+ */
+function buildMaps(size, sample) {
+  const n = size * size;
+  const albedo = new Uint8ClampedArray(n * 4);
+  const rough  = new Uint8ClampedArray(n * 4);
+  const ao     = new Uint8ClampedArray(n * 4);
+  const height = new Float32Array(n);
+  const out = { r: 128, g: 128, b: 128, rough: 0.6, ao: 1, h: 0.5 };
+
+  for (let y = 0; y < size; y++) {
+    const v = (y + 0.5) / size;
+    for (let x = 0; x < size; x++) {
+      const u = (x + 0.5) / size;
+      out.r = 128; out.g = 128; out.b = 128;
+      out.rough = 0.6; out.ao = 1; out.h = 0.5;
+      sample(u, v, out);
+
+      const i = y * size + x;
+      const j = i * 4;
+      albedo[j] = out.r; albedo[j + 1] = out.g; albedo[j + 2] = out.b; albedo[j + 3] = 255;
+      const rv = clamp(out.rough, 0, 1) * 255;
+      rough[j] = rv; rough[j + 1] = rv; rough[j + 2] = rv; rough[j + 3] = 255;
+      const av = clamp(out.ao, 0, 1) * 255;
+      ao[j] = av; ao[j + 1] = av; ao[j + 2] = av; ao[j + 3] = 255;
+      height[i] = out.h;
+    }
+  }
+  return { albedo, rough, ao, height };
+}
+
+/** 由高度场生成切线空间法线贴图（环绕采样，保证无缝） */
+function normalCanvasFromHeight(height, size, strength) {
+  const c = makeCanvas(size);
+  const data = new Uint8ClampedArray(size * size * 4);
+  const wrap = (v) => ((v % size) + size) % size;
+
+  for (let y = 0; y < size; y++) {
+    const yd = wrap(y - 1) * size;
+    const yu = wrap(y + 1) * size;
+    const yr = y * size;
+    for (let x = 0; x < size; x++) {
+      const xl = wrap(x - 1);
+      const xr = wrap(x + 1);
+      const hl = height[yr + xl];
+      const hr = height[yr + xr];
+      const hd = height[yd + x];
+      const hu = height[yu + x];
+
+      let nx = (hl - hr) * strength;
+      let ny = (hu - hd) * strength;   // canvas y 向下，flipY 后 +v 向上
+      let nz = 1.0;
+      const len = Math.sqrt(nx * nx + ny * ny + nz * nz);
+      nx /= len; ny /= len; nz /= len;
+
+      const j = (yr + x) * 4;
+      data[j] = (nx * 0.5 + 0.5) * 255;
+      data[j + 1] = (ny * 0.5 + 0.5) * 255;
+      data[j + 2] = (nz * 0.5 + 0.5) * 255;
+      data[j + 3] = 255;
+    }
+  }
+  ctx2d(c).putImageData(new ImageData(data, size, size), 0, 0);
+  return c;
+}
+
+function makeTexture(canvas, { srgb = false, repeat = [1, 1], anisoLevel = 8 } = {}) {
+  const t = new THREE.CanvasTexture(canvas);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.repeat.set(repeat[0], repeat[1]);
+  t.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+  t.anisotropy = Math.min(anisoLevel, aniso);
+  t.needsUpdate = true;
+  return t;
+}
+
+/** 一次性把 albedo/rough/ao/normal 四张图打包 */
+function textureSet(size, sample, { srgb = true, repeat = [1, 1], normalStrength = 8 } = {}) {
+  const maps = buildMaps(size, sample);
+  return {
+    map:            makeTexture(canvasFromRGBA(maps.albedo, size), { srgb: true, repeat }),
+    roughnessMap:   makeTexture(canvasFromRGBA(maps.rough, size),  { srgb: false, repeat }),
+    aoMap:          makeTexture(canvasFromRGBA(maps.ao, size),     { srgb: false, repeat }),
+    normalMap:      makeTexture(normalCanvasFromHeight(maps.height, size, normalStrength), { srgb: false, repeat }),
+    height: maps.height,
+  };
+}
+
+/* =====================================================================
+   3. 程序化纹理定义
+   ===================================================================== */
+
+/** —— 木地板：10 条板 / 张，板缝、端缝、年轮、孔隙、磨损 —— */
+function buildFloorTexture() {
+  const SIZE = 1024;
+  const PLANKS = 7;
+  const r = makeRandom(77123);
+  const planks = [];
+  for (let i = 0; i < PLANKS; i++) {
+    const splits = [];
+    const n = 1 + Math.floor(r() * 3);
+    for (let k = 0; k < n; k++) splits.push(0.12 + r() * 0.76);
+    planks.push({
+      tone:   0.90 + r() * 0.19,   // 板与板之间的色差必须够大：这是"实木拼板"最直观的读法
+      warm:   0.97 + r() * 0.06,
+      seed:   400 + i * 977,
+      warp:   0.6 + r() * 0.9,
+      ring:   0.90 + r() * 0.70,
+      splits,
+    });
+  }
+
+  return textureSet(SIZE, (u, v, out) => {
+    const pv = v * PLANKS;
+    const pi = Math.min(PLANKS - 1, Math.floor(pv));
+    const p = planks[pi];
+    const local = pv - pi;
+
+    // 板缝（v 方向）
+    const edge = Math.min(local, 1.0 - local);
+    const seam = 1.0 - smooth(0.0, 0.0055, edge);
+
+    // 端缝（u 方向）
+    let endSeam = 0.0;
+    for (let k = 0; k < p.splits.length; k++) {
+      const d = Math.abs(u - p.splits[k]);
+      const dd = Math.min(d, 1.0 - d);
+      endSeam = Math.max(endSeam, 1.0 - smooth(0.0, 0.0016, dd));
+    }
+
+    // —— 年轮：沿 u 拉长的低频波，被噪声轻微扭曲。
+    //    扭曲幅度必须小（≤2 个周期）。早先给到 8.0，等间距年轮被扭成网状，
+    //    放大后就是"粗麻布/编织毯"，完全不像木头。真实木纹是近乎平行、只带缓波。
+    const bigWarp = fbm(u * 0.60, v * 0.22, 2, 3, 0.5, p.seed) - 0.5;
+    const midWarp = fbm(u * 2.00, v * 1.20, 4, 3, 0.5, p.seed + 31) - 0.5;
+    const fineTex = fbm(u * 10.0, v * 4.00, 11, 2, 0.5, p.seed + 77);
+    const band = local * 1.8 * p.ring + bigWarp * 1.4 + midWarp * 0.6;
+    let ring = Math.sin(band * Math.PI * 2.0) * 0.5 + 0.5;
+    ring = Math.pow(ring, 1.6);
+    // 早材 / 晚材的大尺度色带（压到 0.035：0.095 会在整块板上糊出水渍似的斑）
+    const figure = fbm(u * 0.90, v * 0.70, 3, 3, 0.5, p.seed + 113) - 0.5;
+
+    // —— 顺纹拉伸的细纹（导管孔隙）
+    // streak 沿 v 高频、沿 u 低频 = 顺纹的细丝；pores 必须够高频才是"木孔"，
+    // 频率 1.6 时它只是一团低频雾。
+    const streak = fbm(u * 0.50, v * 8.00, 6, 4, 0.52, p.seed + 77);
+    const pores  = fbm(u * 12.0, v * 18.0, 7, 2, 0.50, p.seed + 133);
+
+    // 综合明度
+    let lum = 0.70 + 0.042 * ring + 0.035 * figure + 0.035 * streak - 0.030 * pores * (1.0 - ring)
+            + 0.030 * (fineTex - 0.5);
+    lum *= p.tone;
+
+    // 缝隙：积灰 → 更暗、更粗糙
+    lum *= 1.0 - seam * 0.66;
+    lum *= 1.0 - endSeam * 0.40;
+
+    // 底部反射的暖色 + 冷色高光差（更中性的橡木，避免在暖光下发橙）
+    const baseR = 172, baseG = 136, baseB = 102;
+    out.r = clamp(baseR * lum * p.warm, 0, 255);
+    out.g = clamp(baseG * lum, 0, 255);
+    out.b = clamp((baseB * lum) / p.warm * 1.04, 0, 255);
+
+    // 粗糙度：缝隙极粗糙，板面整体微哑光；不再让年轮驱动粗糙度（否则反射会出现水波纹）
+    const micro = fbm(u * 5.0, v * 6.0, 10, 2, 0.5, p.seed + 201) - 0.5;
+    // 基础粗糙度不能再低：0.36 时板缝的陡坡会在掠射角下炸出成串的白色高光点；
+    // 0.44 时直射区仍像水面能映出窗外树影，0.54 才是真实哑光木地板的手感
+    out.rough = 0.54 + 0.05 * micro + seam * 0.28 + endSeam * 0.16;
+
+    // AO：缝隙处遮蔽
+    out.ao = 1.0 - seam * 0.62 - endSeam * 0.42 - (1.0 - ring) * 0.05;
+
+    // 高度场：只保留板缝与极细颗粒。年轮进高度场会让法线在板宽方向形成波纹反射
+    // 缝隙深度压到 0.20：0.42 的陡降会让缝侧壁在掠射角下成为镜面反射带
+    out.h = 0.55 + 0.02 * fineTex - seam * 0.20 - endSeam * 0.14;
+  }, { srgb: true, normalStrength: 2.5, repeat: [3, 2.5] });
+}
+
+/** —— 墙面：哑光乳胶漆，极细颗粒 + 大面积轻微不均 —— */
+function buildWallTexture() {
+  const SIZE = 512;
+  const set = textureSet(SIZE, (u, v, out) => {
+    const macro = fbm(u, v, 2, 5, 0.55, 913) - 0.5;
+    const micro = fbm(u, v, 48, 3, 0.5, 421) - 0.5;
+    const grain = fbm(u, v, 128, 2, 0.5, 907) - 0.5;
+
+    const lum = 1.0 + macro * 0.05 + micro * 0.022 + grain * 0.016;
+    out.r = clamp(232 * lum, 0, 255);
+    out.g = clamp(227 * lum, 0, 255);
+    out.b = clamp(219 * lum, 0, 255);
+
+    out.rough = 0.90 + micro * 0.05;
+    out.ao = 1.0;
+    out.h = 0.5 + micro * 0.1 + grain * 0.07;
+  }, { srgb: true, normalStrength: 3.0, repeat: [1, 1] });
+  return set;
+}
+
+/** —— 亚麻 / 沙发织物：交叠的经纬线 —— */
+function buildFabricTexture() {
+  const SIZE = 512;
+  const set = textureSet(SIZE, (u, v, out) => {
+    const F = 128;                                   // 编织频率
+    const wx = Math.sin(u * Math.PI * 2 * F);
+    const wy = Math.sin(v * Math.PI * 2 * F);
+    const weave = (wx * wy) * 0.5 + 0.5;
+    // 经线/纬线交替压过，形成斜纹质感
+    const twill = Math.sign(Math.sin((u * 0.8 + v) * Math.PI * 2 * F * 0.25));
+    const soft = fbm(u, v, 8, 3, 0.5, 331) - 0.5;
+    const slub = fbm(u * 0.6, v * 5.0, 16, 2, 0.5, 88) - 0.5; // 竹节纱
+
+    const lum = 1.0 + weave * 0.055 + twill * 0.012 + soft * 0.10 + slub * 0.07;
+    out.r = clamp(196 * lum, 0, 255);
+    out.g = clamp(186 * lum, 0, 255);
+    out.b = clamp(170 * lum, 0, 255);
+
+    out.rough = 0.86 + soft * 0.06 - weave * 0.03;
+    out.ao = 1.0 - weave * 0.05;
+    out.h = 0.5 + weave * 0.28 + twill * 0.06 + slub * 0.12;
+  }, { srgb: true, normalStrength: 11.0, repeat: [1, 1] });
+  return set;
+}
+
+/** —— 羊毛地毯：短绒 + 方向性绒毛 —— */
+function buildRugTexture() {
+  const SIZE = 512;
+  const set = textureSet(SIZE, (u, v, out) => {
+    // 绒毛要"柔"：频率 30 的高频 fbm 在 16 的法线强度下会炸成砂砾/碎石。
+    // 羊毛地毯的真实观感是低对比、方向柔和的绒面，法线只能给一点点。
+    const fuzz = fbm(u, v, 12, 4, 0.55, 5021);
+    const fine = fbm(u * 1.5, v * 0.7, 40, 2, 0.5, 771);
+    const fleck = fbm(u, v, 6, 3, 0.5, 4123);
+    const clump = Math.pow(fbm(u, v, 9, 3, 0.5, 991), 2.0);
+
+    const lum = 1.0 + (fuzz - 0.5) * 0.07 + (fine - 0.5) * 0.05 + (clump - 0.25) * 0.04;
+    out.r = clamp(176 * lum, 0, 255);
+    out.g = clamp(168 * lum, 0, 255);
+    out.b = clamp(154 * lum, 0, 255);
+
+    out.rough = 0.93 + (fuzz - 0.5) * 0.05;
+    out.ao = 1.0 - (1.0 - fuzz) * 0.08;
+    out.h = 0.5 + (fuzz - 0.5) * 0.26 + (fine - 0.5) * 0.13 + (fleck - 0.5) * 0.07;
+  }, { srgb: true, normalStrength: 3.0, repeat: [1, 1] });
+  return set;
+}
+
+/** —— 深色家具木（胡桃木）—— */
+function buildWalnutTexture() {
+  const SIZE = 512;
+  const set = textureSet(SIZE, (u, v, out) => {
+    const warp = fbm(u, v, 3, 4, 0.55, 6712) - 0.5;
+    const ringCoord = v * 9.0 + warp * 4.0 + (fbm(u * 0.5, v * 5.0, 6, 3, 0.5, 3311) - 0.5) * 2.2;
+    const ring = Math.pow(Math.abs(Math.sin(ringCoord * Math.PI)), 0.7);
+    const streak = fbm(u * 0.3, v * 9.0, 8, 4, 0.5, 1155);
+    const pore = fbm(u * 3.0, v * 40.0, 10, 2, 0.5, 7711);
+
+    const lum = 0.55 + 0.30 * ring + 0.20 * streak - 0.10 * pore * (1.0 - ring);
+    out.r = clamp(78 * lum * 1.02, 0, 255);
+    out.g = clamp(52 * lum, 0, 255);
+    out.b = clamp(38 * lum, 0, 255);
+
+    out.rough = 0.40 + 0.22 * (1.0 - ring) + pore * 0.05;
+    out.ao = 1.0 - (1.0 - streak) * 0.12;
+    out.h = 0.5 + ring * 0.16 + streak * 0.08 - pore * 0.05;
+  }, { srgb: true, normalStrength: 10.0, repeat: [1, 1] });
+  return set;
+}
+
+/** —— 拉丝金属：细微的拉丝方向 + 斑驳 —— */
+function buildBrushedMetalTexture() {
+  const SIZE = 512;
+  const set = textureSet(SIZE, (u, v, out) => {
+    const brush = fbm(u * 0.12, v * 30.0, 26, 3, 0.5, 4471);
+    const blot  = fbm(u, v, 6, 3, 0.5, 8812);
+    const lum = 0.86 + (brush - 0.5) * 0.14 + (blot - 0.5) * 0.07;
+    out.r = clamp(150 * lum, 0, 255);
+    out.g = clamp(150 * lum, 0, 255);
+    out.b = clamp(152 * lum, 0, 255);
+    out.rough = 0.28 + (brush - 0.5) * 0.14 + (blot - 0.5) * 0.10;
+    out.ao = 1.0;
+    out.h = 0.5 + (brush - 0.5) * 0.12;
+  }, { srgb: true, normalStrength: 4.0, repeat: [1, 1] });
+  return set;
+}
+
+/** —— 陶土 / 无釉陶瓷：粗糙的颗粒 —— */
+function buildCeramicTexture() {
+  const SIZE = 512;
+  const set = textureSet(SIZE, (u, v, out) => {
+    const grain = fbm(u, v, 64, 4, 0.55, 6612);
+    const blot  = fbm(u, v, 5, 4, 0.55, 2231);
+    const lum = 1.0 + (grain - 0.5) * 0.06 + (blot - 0.5) * 0.08;
+    out.r = clamp(214 * lum, 0, 255);
+    out.g = clamp(206 * lum, 0, 255);
+    out.b = clamp(192 * lum, 0, 255);
+    out.rough = 0.32 + (grain - 0.5) * 0.16;
+    out.ao = 1.0;
+    out.h = 0.5 + (grain - 0.5) * 0.25;
+  }, { srgb: true, normalStrength: 6.0, repeat: [1, 1] });
+  return set;
+}
+
+/** —— 叶片（带 alpha）：一片龟背竹式的叶子，程序化绘制 —— */
+function buildLeafTexture() {
+  const S = 512;
+  const c = makeCanvas(S);
+  const g = ctx2d(c);
+  g.clearRect(0, 0, S, S);
+
+  // 叶片轮廓：用参数方程画一个圆润的尖叶
+  g.save();
+  g.translate(S * 0.5, S * 0.52);
+
+  function leafPath(scale, rot) {
+    g.save();
+    g.rotate(rot);
+    g.beginPath();
+    const N = 90;
+    for (let i = 0; i <= N; i++) {
+      const t = i / N;
+      const ang = Math.PI * 2 * t;
+      // 沿参数方向：纵向长、横向胖，一端收尖
+      const rr = 0.5 + 0.5 * Math.sin(t * Math.PI);   // 单瓣
+      const x = Math.cos(ang) * S * 0.30 * rr * scale;
+      const y = Math.sin(ang) * S * 0.40 * scale;
+      if (i === 0) g.moveTo(x, y); else g.lineTo(x, y);
+    }
+    g.closePath();
+    g.restore();
+  }
+
+  const grad = g.createRadialGradient(0, -S * 0.05, S * 0.05, 0, 0, S * 0.42);
+  grad.addColorStop(0.0, '#5d7d4a');
+  grad.addColorStop(0.45, '#41643a');
+  grad.addColorStop(1.0, '#2c4a2c');
+
+  leafPath(1.0, 0);
+  g.fillStyle = grad;
+  g.fill();
+
+  // 中脉
+  g.strokeStyle = 'rgba(150,180,120,0.55)';
+  g.lineWidth = S * 0.012;
+  g.beginPath();
+  g.moveTo(0, S * 0.38);
+  g.lineTo(0, -S * 0.38);
+  g.stroke();
+
+  // 侧脉
+  g.strokeStyle = 'rgba(140,172,116,0.32)';
+  g.lineWidth = S * 0.0055;
+  for (let i = 0; i < 9; i++) {
+    const y = S * 0.32 - i * S * 0.078;
+    const dir = i % 2 === 0 ? 1 : -1;
+    g.beginPath();
+    g.moveTo(0, y);
+    g.quadraticCurveTo(dir * S * 0.10, y - S * 0.05, dir * S * 0.24, y - S * 0.13);
+    g.stroke();
+  }
+  g.restore();
+
+  // 边缘轻微虫咬 / 不规则（擦除少量像素）
+  const r = makeRandom(5150);
+  const img = g.getImageData(0, 0, S, S);
+  const d = img.data;
+  for (let y = 0; y < S; y++) {
+    for (let x = 0; x < S; x++) {
+      const j = (y * S + x) * 4;
+      if (d[j + 3] > 20) {
+        const n = fbm(x / S, y / S, 40, 2, 0.5, 2211);
+        if (n > 0.80) d[j + 3] = 0;
+      }
+    }
+  }
+  g.putImageData(img, 0, 0);
+
+  const t = makeTexture(c, { srgb: true, repeat: [1, 1], anisoLevel: 4 });
+  t.wrapS = t.wrapT = THREE.ClampToEdgeWrapping;
+  return t;
+}
+
+/** —— 窗外天空：过曝的午后日光 + 模糊云带 —— */
+function buildSkyTexture() {
+  const W = 1024, H = 1024;
+  const c = makeCanvas(W, H);
+  const g = ctx2d(c);
+
+  // 真实的逆光窗景：天空是偏冷的蓝，云是背光的灰蓝，只有云的边缘被太阳
+  // 镀一层暖白；树冠接近黑。关键是"对比度"——之前的版本整条渐变都在 0.8 以上，
+  // 乘上 HDR 系数之后全被 ACES 压成纯白，窗外等于贴了一张纸。
+  const grad = g.createLinearGradient(0, 0, 0, H);
+  grad.addColorStop(0.00, '#6b96c2');
+  grad.addColorStop(0.18, '#8cb2d6');
+  grad.addColorStop(0.42, '#b2cee4');
+  grad.addColorStop(0.64, '#d2e1ec');
+  grad.addColorStop(0.82, '#e8dfce');
+  grad.addColorStop(1.00, '#d6c9b2');
+  g.fillStyle = grad;
+  g.fillRect(0, 0, W, H);
+
+  // 云：先压暗主体（背光面），再在云的解析边缘补一圈暖高光。
+  // 提亮整片云是错的——逆光下的云主体是暗的，只有轮廓发亮。
+  const img = g.getImageData(0, 0, W, H);
+  const d = img.data;
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const u = x / W, v = y / H;
+      const cl = fbm(u * 0.85, v * 1.55, 4, 6, 0.55, 8812);
+      const cl2 = fbm(u * 2.3, v * 3.6, 6, 5, 0.5, 339);
+      const body = smooth(0.42, 0.76, cl * 0.72 + cl2 * 0.28) * smooth(0.72, 0.14, v);
+      if (body > 0.001) {
+        const j = (y * W + x) * 4;
+        const shade = body * 0.46;              // 云主体压暗
+        const rim = Math.pow(body, 5.0) * 58;   // 边缘的高光
+        d[j]     = clamp(d[j]     * (1.0 - shade) + rim, 0, 255);
+        d[j + 1] = clamp(d[j + 1] * (1.0 - shade) + rim * 0.97, 0, 255);
+        d[j + 2] = clamp(d[j + 2] * (1.0 - shade * 0.86) + rim * 0.88, 0, 255);
+      }
+    }
+  }
+  g.putImageData(img, 0, 0);
+
+  // 树冠剪影：接近黑，只留一点冷绿。轮廓用三个频率的 fbm 叠加，
+  // 避免成整齐的海浪线——真实的树冠边界是碎叶。
+  g.save();
+  g.globalCompositeOperation = 'source-over';
+  const treeGrad = g.createLinearGradient(0, H * 0.58, 0, H);
+  treeGrad.addColorStop(0, 'rgba(11,17,10,0.0)');
+  treeGrad.addColorStop(0.28, 'rgba(12,19,10,0.70)');
+  treeGrad.addColorStop(1, 'rgba(7,11,6,0.94)');
+  g.fillStyle = treeGrad;
+  g.beginPath();
+  g.moveTo(0, H);
+  for (let x = 0; x <= W; x += 4) {
+    const u = x / W;
+    const h = H * (0.64
+      + 0.10 * fbm(u * 1.0, 0.5, 5, 4, 0.55, 611)
+      - 0.06 * fbm(u * 0.5, 0.7, 11, 3, 0.5, 99)
+      + 0.030 * fbm(u * 7.0, 0.9, 9, 2, 0.5, 441));
+    g.lineTo(x, h);
+  }
+  g.lineTo(W, H);
+  g.closePath();
+  g.fill();
+  g.restore();
+
+  // 树冠内部的叶簇：让它不是一块实心色块
+  g.save();
+  g.globalAlpha = 0.55;
+  for (let i = 0; i < 460; i++) {
+    const r = makeRandom(9100 + i * 7);
+    const x = r() * W;
+    const y = H * (0.69 + r() * 0.31);
+    const rad = 3 + r() * 12;
+    g.fillStyle = r() > 0.72 ? 'rgba(20,30,16,0.45)' : 'rgba(5,9,4,0.55)';
+    g.beginPath();
+    g.ellipse(x, y, rad, rad * 0.55, r() * Math.PI, 0, Math.PI * 2);
+    g.fill();
+  }
+  g.restore();
+
+  const t = makeTexture(c, { srgb: true, repeat: [1, 1], anisoLevel: 4 });
+  t.wrapS = t.wrapT = THREE.ClampToEdgeWrapping;
+  return t;
+}
+
+/** —— 窗玻璃的灰尘与竖向水痕：灰度图，白 = 更不透明（更脏） —— */
+function buildWindowDustTexture() {
+  const W = 512, H = 512;
+  const c = makeCanvas(W, H);
+  const g = ctx2d(c);
+  const img = g.createImageData(W, H);
+  const d = img.data;
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const u = x / W, v = y / H;
+      // 中心最干净，四周最脏；顶角尤其（雨水把灰冲下去，积在角上）
+      const edge = Math.max(
+        smooth(0.46, 0.02, u), smooth(0.46, 0.02, 1.0 - u),
+        smooth(0.44, 0.02, v), smooth(0.26, 0.02, 1.0 - v)
+      );
+      // 竖向水痕：低频噪声在 x 上拉高频率、在 y 上拉低，形成长条
+      const drip = fbm(u * 30.0, v * 1.4, 5, 4, 0.55, 5501);
+      const dirt = fbm(u * 3.0, v * 2.0, 4, 4, 0.5, 771);
+      const a = 0.050 + edge * 0.30 + smooth(0.56, 0.88, drip) * 0.10 + dirt * 0.030;
+      const k = (y * W + x) * 4;
+      const vv = clamp(a, 0, 1) * 255;
+      d[k] = vv; d[k + 1] = vv; d[k + 2] = vv; d[k + 3] = 255;
+    }
+  }
+  g.putImageData(img, 0, 0);
+  const t = makeTexture(c, { srgb: false, repeat: [1, 1], anisoLevel: 8 });
+  t.wrapS = t.wrapT = THREE.ClampToEdgeWrapping;
+  return t;
+}
+
+/** —— 抽象挂画：米色底 + 几笔赭石/靛蓝色块 —— */
+function buildArtTexture() {
+  const W = 640, H = 800;
+  const c = makeCanvas(W, H);
+  const g = ctx2d(c);
+  const r = makeRandom(20406);
+
+  g.fillStyle = '#e7dfd1';
+  g.fillRect(0, 0, W, H);
+
+  // 纸张纤维
+  const img = g.getImageData(0, 0, W, H);
+  const d = img.data;
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const n = fbm(x / W, y / H, 8, 4, 0.55, 9122) - 0.5;
+      const j = (y * W + x) * 4;
+      d[j] += n * 14; d[j + 1] += n * 13; d[j + 2] += n * 12;
+    }
+  }
+  g.putImageData(img, 0, 0);
+
+  // 色块
+  const palette = ['#b2603a', '#8c6a4b', '#3d4d5c', '#c9a06a', '#7d4634'];
+  for (let i = 0; i < 7; i++) {
+    g.save();
+    g.globalAlpha = 0.22 + r() * 0.5;
+    g.fillStyle = palette[Math.floor(r() * palette.length)];
+    const x = r() * W * 0.8;
+    const y = r() * H * 0.8;
+    const w = W * (0.12 + r() * 0.42);
+    const h = H * (0.08 + r() * 0.32);
+    g.translate(x + w * 0.5, y + h * 0.5);
+    g.rotate((r() - 0.5) * 0.5);
+    g.beginPath();
+    g.roundRect(-w * 0.5, -h * 0.5, w, h, Math.min(w, h) * 0.06);
+    g.fill();
+    g.restore();
+  }
+
+  // 几根炭笔线
+  g.strokeStyle = 'rgba(40,36,32,0.42)';
+  g.lineWidth = 2.2;
+  for (let i = 0; i < 5; i++) {
+    g.beginPath();
+    const x0 = r() * W, y0 = r() * H;
+    g.moveTo(x0, y0);
+    g.bezierCurveTo(
+      x0 + (r() - 0.5) * W * 0.6, y0 + (r() - 0.5) * H * 0.3,
+      x0 + (r() - 0.5) * W * 0.7, y0 + (r() - 0.5) * H * 0.5,
+      x0 + (r() - 0.5) * W * 0.8, y0 + (r() - 0.5) * H * 0.6
+    );
+    g.stroke();
+  }
+
+  // 画布织物纹理
+  const img2 = g.getImageData(0, 0, W, H);
+  const d2 = img2.data;
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const weave = Math.sin(x * 1.7) * Math.sin(y * 1.7) * 0.5 + 0.5;
+      const j = (y * W + x) * 4;
+      const k = 1 + (weave - 0.5) * 0.035;
+      d2[j] *= k; d2[j + 1] *= k; d2[j + 2] *= k;
+    }
+  }
+  g.putImageData(img2, 0, 0);
+
+  const t = makeTexture(c, { srgb: true, repeat: [1, 1], anisoLevel: 4 });
+  t.wrapS = t.wrapT = THREE.ClampToEdgeWrapping;
+  return t;
+}
+
+/** —— 尘埃精灵：柔和径向光点 —— */
+function buildDustSprite() {
+  const S = 64;
+  const c = makeCanvas(S);
+  const g = ctx2d(c);
+  const grad = g.createRadialGradient(S / 2, S / 2, 0, S / 2, S / 2, S / 2);
+  grad.addColorStop(0.0, 'rgba(255,255,255,1)');
+  grad.addColorStop(0.25, 'rgba(255,248,232,0.85)');
+  grad.addColorStop(0.6, 'rgba(255,240,214,0.22)');
+  grad.addColorStop(1.0, 'rgba(255,235,200,0)');
+  g.fillStyle = grad;
+  g.fillRect(0, 0, S, S);
+  return makeTexture(c, { srgb: false, repeat: [1, 1], anisoLevel: 1 });
+}
+
+/** —— 书本封面微纹理（细布纹，接近纯色）—— */
+function buildPaperTexture() {
+  const S = 256;
+  const c = makeCanvas(S);
+  const g = ctx2d(c);
+  const img = g.createImageData(S, S);
+  const d = img.data;
+  for (let y = 0; y < S; y++) {
+    for (let x = 0; x < S; x++) {
+      const n = fbm(x / S, y / S, 24, 3, 0.5, 517);
+      const j = (y * S + x) * 4;
+      const v = 226 + (n - 0.5) * 26;
+      d[j] = v; d[j + 1] = v * 0.985; d[j + 2] = v * 0.955; d[j + 3] = 255;
+    }
+  }
+  g.putImageData(img, 0, 0);
+  return makeTexture(c, { srgb: true, repeat: [1, 1], anisoLevel: 4 });
+}
+
+/* =====================================================================
+   4.  生成全部纹理（分帧让出主线程，避免加载卡死）
+   ===================================================================== */
+
+const TEX = {};
+const progressBar = document.querySelector('#bar i');
+const stageLabel = document.querySelector('#stage');
+
+function setProgress(p, label) {
+  progressBar.style.width = (clamp(p, 0, 1) * 100).toFixed(1) + '%';
+  if (label) stageLabel.textContent = label;
+}
+const nextFrame = () => new Promise((res) => requestAnimationFrame(() => setTimeout(res, 0)));
+
+async function buildAllTextures() {
+  setProgress(0.04, 'weaving floorboards');
+  await nextFrame();
+  TEX.floor = buildFloorTexture();
+
+  setProgress(0.30, 'mixing plaster');
+  await nextFrame();
+  TEX.wall = buildWallTexture();
+
+  setProgress(0.42, 'weaving linen');
+  await nextFrame();
+  TEX.fabric = buildFabricTexture();
+
+  setProgress(0.54, 'tufting wool');
+  await nextFrame();
+  TEX.rug = buildRugTexture();
+
+  setProgress(0.64, 'milling walnut');
+  await nextFrame();
+  TEX.walnut = buildWalnutTexture();
+
+  setProgress(0.74, 'brushing metal');
+  await nextFrame();
+  TEX.metal = buildBrushedMetalTexture();
+  TEX.ceramic = buildCeramicTexture();
+
+  setProgress(0.84, 'growing foliage');
+  await nextFrame();
+  TEX.leaf = buildLeafTexture();
+  TEX.sky = buildSkyTexture();
+  TEX.windowDust = buildWindowDustTexture();
+  TEX.art = buildArtTexture();
+  TEX.dust = buildDustSprite();
+  TEX.paper = buildPaperTexture();
+
+  setProgress(0.94, 'painting');
+  await nextFrame();
+}
+
+/* =====================================================================
+   5.  渲染器 / 场景 / 相机
+   ===================================================================== */
+
+const container = document.getElementById('app');
+const W = () => window.innerWidth;
+const H = () => window.innerHeight;
+
+const renderer = new THREE.WebGLRenderer({
+  antialias: false,          // 后处理链路里不需要 MSAA，改为像素比 + 轻微颗粒
+  powerPreference: 'high-performance',
+  stencil: false,
+  alpha: false,
+  depth: true,
+});
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.6));
+renderer.setSize(W(), H());
+renderer.toneMapping = THREE.ACESFilmicToneMapping;   // 电影感的核心色调映射
+renderer.toneMappingExposure = 0.86;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.autoClear = true;
+container.appendChild(renderer.domElement);
+aniso = renderer.capabilities.getMaxAnisotropy();
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0a0b0e);
+scene.fog = new THREE.FogExp2(0x1a1a1c, 0.006);   // 极淡的空气雾，让远景略微退后
+
+const camera = new THREE.PerspectiveCamera(46, W() / H(), 0.03, 120);
+camera.position.set(-2.95, 1.62, 2.72);
+const CAM_TARGET = new THREE.Vector3(0.72, 1.30, -0.85);
+camera.lookAt(CAM_TARGET);
+
+/* =====================================================================
+   6.  材质
+   ===================================================================== */
+
+function std(params) { return new THREE.MeshStandardMaterial(params); }
+function phys(params) { return new THREE.MeshPhysicalMaterial(params); }
+
+/** 给几何体补 uv1（AO 贴图需要第二套 UV） */
+function withUV1(geo) {
+  if (!geo.attributes.uv1) {
+    const uv = geo.attributes.uv;
+    if (uv) geo.setAttribute('uv1', new THREE.BufferAttribute(uv.array, 2));
+  }
+  return geo;
+}
+
+const MAT = {};
+
+function buildMaterials() {
+  // —— 地板：实木，微光泽，清晰的板缝法线
+  MAT.floor = std({
+    map: TEX.floor.map,
+    roughnessMap: TEX.floor.roughnessMap,
+    normalMap: TEX.floor.normalMap,
+    aoMap: TEX.floor.aoMap,
+    normalScale: new THREE.Vector2(1.0, 1.0),
+    roughness: 1.0,
+    metalness: 0.0,
+    color: 0xffffff,
+    envMapIntensity: 0.55,
+  });
+
+  // —— 墙面：高粗糙度哑光，接受柔和渐变
+  MAT.wall = std({
+    map: TEX.wall.map,
+    roughnessMap: TEX.wall.roughnessMap,
+    normalMap: TEX.wall.normalMap,
+    normalScale: new THREE.Vector2(0.35, 0.35),
+    roughness: 1.0,
+    metalness: 0.0,
+    color: 0xf2ede4,
+    envMapIntensity: 0.20,
+  });
+
+  // —— 天花板略偏冷
+  MAT.ceiling = std({
+    map: TEX.wall.map,
+    roughnessMap: TEX.wall.roughnessMap,
+    normalMap: TEX.wall.normalMap,
+    normalScale: new THREE.Vector2(0.25, 0.25),
+    roughness: 1.0,
+    metalness: 0.0,
+    color: 0xeae7e0,
+    envMapIntensity: 0.20,
+  });
+
+  // —— 沙发布艺（带 sheen 的亚麻）
+  MAT.fabric = phys({
+    map: TEX.fabric.map,
+    roughnessMap: TEX.fabric.roughnessMap,
+    normalMap: TEX.fabric.normalMap,
+    normalScale: new THREE.Vector2(0.75, 0.75),
+    aoMap: TEX.fabric.aoMap,
+    roughness: 1.0,
+    metalness: 0.0,
+    color: 0xd8cfc0,
+    sheen: 0.55,                    // 织物掠射角的绒感
+    sheenRoughness: 0.75,
+    sheenColor: new THREE.Color(0xffd9b0),
+    envMapIntensity: 0.45,
+  });
+
+  // —— 地毯
+  MAT.rug = std({
+    map: TEX.rug.map,
+    roughnessMap: TEX.rug.roughnessMap,
+    normalMap: TEX.rug.normalMap,
+    normalScale: new THREE.Vector2(1.3, 1.3),
+    roughness: 1.0,
+    metalness: 0.0,
+    color: 0xcfc6b6,
+    envMapIntensity: 0.22,
+  });
+
+  // —— 胡桃木家具
+  MAT.walnut = std({
+    map: TEX.walnut.map,
+    roughnessMap: TEX.walnut.roughnessMap,
+    normalMap: TEX.walnut.normalMap,
+    normalScale: new THREE.Vector2(0.6, 0.6),
+    roughness: 1.0,
+    metalness: 0.0,
+    color: 0xffffff,
+    envMapIntensity: 0.55,
+  });
+
+  // —— 哑光黑金属（窗框、灯杆）
+  MAT.metalDark = std({
+    map: TEX.metal.map,
+    roughnessMap: TEX.metal.roughnessMap,
+    normalMap: TEX.metal.normalMap,
+    normalScale: new THREE.Vector2(0.4, 0.4),
+    roughness: 0.72,
+    metalness: 0.92,
+    color: 0x3a3a3c,
+    envMapIntensity: 1.0,
+  });
+
+  // —— 拉丝黄铜（细节件）
+  MAT.brass = std({
+    map: TEX.metal.map,
+    roughnessMap: TEX.metal.roughnessMap,
+    roughness: 0.62,
+    metalness: 1.0,
+    color: 0xb08d5a,
+    envMapIntensity: 1.2,
+  });
+
+  // —— 白瓷
+  MAT.ceramic = phys({
+    map: TEX.ceramic.map,
+    roughnessMap: TEX.ceramic.roughnessMap,
+    normalMap: TEX.ceramic.normalMap,
+    normalScale: new THREE.Vector2(0.35, 0.35),
+    roughness: 1.0,
+    metalness: 0.0,
+    color: 0xf4f0e8,
+    clearcoat: 0.75,
+    clearcoatRoughness: 0.18,
+    envMapIntensity: 0.9,
+  });
+
+  // —— 窗玻璃：以极低不透明度 + 强反射模拟，避免 transmission 的开销与排序问题。
+  //    透明度交给 alphaMap：中心 5%（几乎看不见），顶角与水痕处 30%+，
+  //    于是玻璃有了"被擦过但没擦干净"的真实痕迹。
+  MAT.glass = phys({
+    color: 0xdfeaf0,
+    alphaMap: TEX.windowDust,
+    metalness: 0.0,
+    roughness: 0.035,
+    transparent: true,
+    opacity: 1.0,
+    ior: 1.52,
+    reflectivity: 1.0,
+    envMapIntensity: 2.2,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+  });
+
+  // —— 窗帘：亚麻，双面
+  MAT.curtain = std({
+    map: TEX.fabric.map,
+    roughnessMap: TEX.fabric.roughnessMap,
+    normalMap: TEX.fabric.normalMap,
+    normalScale: new THREE.Vector2(0.6, 0.6),
+    roughness: 1.0,
+    metalness: 0.0,
+    color: 0xd6cbb8,
+    side: THREE.DoubleSide,
+    envMapIntensity: 0.42,
+  });
+
+  // —— 灯罩织物（自发光内层用另一份材质）
+  MAT.shade = std({
+    map: TEX.fabric.map,
+    roughnessMap: TEX.fabric.roughnessMap,
+    normalMap: TEX.fabric.normalMap,
+    normalScale: new THREE.Vector2(0.4, 0.4),
+    roughness: 1.0,
+    metalness: 0.0,
+    color: 0xf0e2cc,
+    emissive: new THREE.Color(0xffb066),
+    emissiveIntensity: 0.55,
+    side: THREE.DoubleSide,
+    envMapIntensity: 0.25,
+  });
+
+  // —— 书页（buildPaperTexture 返回的是单张贴图，不是 textureSet）
+  MAT.paper = std({
+    map: TEX.paper,
+    roughness: 0.92,
+    metalness: 0.0,
+    color: 0xf2ece0,
+    envMapIntensity: 0.25,
+  });
+
+  // —— 室内植物
+  MAT.leaf = std({
+    map: TEX.leaf,
+    transparent: true,
+    alphaTest: 0.45,
+    roughness: 0.62,
+    metalness: 0.0,
+    side: THREE.DoubleSide,
+    color: 0xffffff,
+    emissive: new THREE.Color(0x22340f),
+    emissiveIntensity: 0.35,        // 逆光时叶片的透光感
+    envMapIntensity: 0.5,
+  });
+
+  MAT.terracotta = std({
+    map: TEX.ceramic.map,
+    roughnessMap: TEX.ceramic.roughnessMap,
+    normalMap: TEX.ceramic.normalMap,
+    normalScale: new THREE.Vector2(0.6, 0.6),
+    roughness: 1.0,
+    metalness: 0.0,
+    color: 0xa9866a,
+    envMapIntensity: 0.4,
+  });
+
+  MAT.soil = std({ color: 0x241a12, roughness: 0.98, metalness: 0.0, envMapIntensity: 0.1 });
+
+  MAT.windowSky = new THREE.MeshBasicMaterial({
+    map: TEX.sky,
+    // HDR 值：窗玻璃中心压到接近纯白，但树冠与云的暗部（贴图里只有 0.1~0.3）
+    // 乘上来仍低于 1.0，所以轮廓能留住 —— 这是"窗外有景"而不是"窗外一片白"的关键。
+    color: new THREE.Color(1.58, 1.64, 1.74),
+    fog: false,
+  });
+
+  MAT.art = std({
+    map: TEX.art,
+    roughness: 0.82,
+    metalness: 0.0,
+    color: 0xffffff,
+    envMapIntensity: 0.35,
+  });
+}
+
+/* =====================================================================
+   7.  小工具：圆角盒 / 布料褶皱 / 圆角平面
+   ===================================================================== */
+
+const ROOM = { w: 8, d: 6, h: 3.0, wall: 0.16 };
+
+/** 自带 chamfer 的盒体 —— 所有硬表面家具都走这里，保证边缘能挂住高光 */
+function rbox(w, h, d, r = 0.006, seg = 3) {
+  return new RoundedBoxGeometry(w, h, d, seg, Math.min(r, Math.min(w, h, d) * 0.49));
+}
+
+function addMesh(geo, mat, opts = {}) {
+  const m = new THREE.Mesh(geo, mat);
+  m.castShadow = opts.cast !== false;
+  m.receiveShadow = opts.receive !== false;
+  return m;
+}
+
+/** 给平面加柔和的褶皱（窗帘） */
+function makeCurtainGeometry(w, h, segX, segY, folds, amp, seed) {
+  const geo = new THREE.PlaneGeometry(w, h, segX, segY);
+  const pos = geo.attributes.position;
+  const v = new THREE.Vector3();
+  for (let i = 0; i < pos.count; i++) {
+    v.fromBufferAttribute(pos, i);
+    const u = (v.x / w) + 0.5;
+    const t = (v.y / h) + 0.5;
+    const fold = Math.sin(u * Math.PI * 2 * folds + seed) * amp;
+    const fold2 = Math.sin(u * Math.PI * 2 * folds * 2.35 + 1.7 + seed) * amp * 0.35;
+    const droop = Math.pow(1.0 - t, 1.6) * 0.02 * Math.sin(u * 23.0);
+    pos.setZ(i, fold + fold2 + droop);
+    // 布料在两侧自然收拢
+    const gather = smooth(0.0, 0.06, u) * smooth(1.0, 0.94, u);
+    pos.setX(i, v.x * (0.86 + 0.14 * gather));
+  }
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/* =====================================================================
+   8.  IBL 环境贴图 —— 程序化"房间"用 PMREM 卷积成辐照度探针
+       这里不是简单的 RoomEnvironment，而是按本场景的配色手工搭的
+       （天光偏冷 / 窗侧偏暖 / 地板反弹暖棕），让暗部反射与主色调一致。
+   ===================================================================== */
+function buildEnvironment() {
+  const envScene = new THREE.Scene();
+  const quadGeo = new THREE.PlaneGeometry(1, 1);
+
+  function panel(color, intensity, w, h, pos, rotX, rotY) {
+    const mat = new THREE.MeshBasicMaterial({
+      side: THREE.DoubleSide,
+      color: new THREE.Color(color).multiplyScalar(intensity),
+    });
+    const mesh = new THREE.Mesh(quadGeo, mat);
+    mesh.scale.set(w, h, 1);
+    mesh.position.copy(pos);
+    mesh.rotation.set(rotX || 0, rotY || 0, 0);
+    envScene.add(mesh);
+  }
+
+  const V = (x, y, z) => new THREE.Vector3(x, y, z);
+  // 顶部：天光。强度刻意压低 —— 低角度阳光照不到天花板，
+  // 真实室内里它是画面最暗的几块面之一，亮过头会把整张图的层次压平
+  panel(0xbccbe4, 0.22, 12, 12, V(0, 5.4, 0), Math.PI / 2, 0);
+  // 窗侧（+X）：暖白日光
+  panel(0xffe2b8, 1.55, 10, 6, V(6.5, 1.6, 0), 0, -Math.PI / 2);
+  // 对侧（-X）：被窗光照亮后二次反弹的墙面 —— 真实室内这是最亮的墙之一，
+  // 压成暗色会让房间看起来像只有一盏吊灯的盒子
+  panel(0x9c8c74, 0.55, 10, 6, V(-6.5, 1.6, 0), 0, Math.PI / 2);
+  // 地面：木地板反弹的暖棕。这一块的权重决定了"GI 感"的强弱 ——
+  // PMREM 的漫反射辐照度里，地板是朝上表面的主要间接光源
+  panel(0x8a6038, 0.95, 14, 14, V(0, -0.4, 0), -Math.PI / 2, 0);
+  // 前后：中性暗部
+  panel(0x3e4048, 0.28, 12, 6, V(0, 1.6, -6.5), 0, 0);
+  panel(0x33353c, 0.22, 12, 6, V(0, 1.6, 6.5), 0, Math.PI);
+
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  const rt = pmrem.fromScene(envScene, 0.035, 0.1, 100);
+  pmrem.dispose();
+  envScene.traverse((o) => {
+    if (o.isMesh) { o.geometry.dispose(); o.material.dispose(); }
+  });
+  return rt.texture;
+}
+
+/* =====================================================================
+   9.  克隆材质并改纹理重复（同一织物在不同尺寸上保持同样的编织密度）
+   ===================================================================== */
+function cloneWithRepeat(mat, rx, ry) {
+  const m = mat.clone();
+  ['map', 'roughnessMap', 'normalMap', 'aoMap', 'emissiveMap'].forEach((k) => {
+    if (m[k] && m[k].isTexture) {
+      m[k] = m[k].clone();
+      m[k].repeat.set(rx, ry);
+      m[k].needsUpdate = true;
+    }
+  });
+  return m;
+}
+
+/* =====================================================================
+   10.  房间外壳
+   ===================================================================== */
+const ROOT = new THREE.Group();
+scene.add(ROOT);
+
+/** 需要在函数外部引用的场景对象 */
+const REFS = { glass: [], curtains: [], sky: null };
+
+function buildSceneContents() {
+
+const FLOOR_Y = 0.0;
+// 房间内表面：x ∈ [-4, 4]，z ∈ [-3, 3]，y ∈ [0, 3]
+const INNER = { x0: -4.0, x1: 4.0, z0: -3.0, z1: 3.0, y0: 0.0, y1: 3.0 };
+const WT = ROOM.wall;                 // 墙厚
+const WIN = { z0: -2.45, z1: 1.25, y0: 0.14, y1: 2.74 };   // 窗洞
+
+/* ---- 地板 ---- */
+{
+  const g = new THREE.BoxGeometry(ROOM.w + 0.02, 0.14, ROOM.d + 0.02);
+  g.translate(0, -0.07, 0);
+  const floor = new THREE.Mesh(g, MAT.floor);
+  floor.receiveShadow = true;
+  floor.castShadow = false;
+  ROOT.add(floor);
+
+  // 地板下的"地台"边缘，避免从窗户缝隙看到虚空
+  const base = new THREE.Mesh(
+    new THREE.BoxGeometry(ROOM.w + 0.6, 0.9, ROOM.d + 0.6),
+    new THREE.MeshStandardMaterial({ color: 0x2b2520, roughness: 0.95, metalness: 0.0 })
+  );
+  base.position.y = -0.55;
+  base.receiveShadow = true;
+  ROOT.add(base);
+}
+
+/* ---- 天花板 ---- */
+{
+  const g = new THREE.BoxGeometry(ROOM.w + 0.02, 0.14, ROOM.d + 0.02);
+  g.translate(0, 0.07, 0);
+  const ceil = new THREE.Mesh(g, MAT.ceiling);
+  ceil.position.y = INNER.y1;
+  ceil.receiveShadow = true;
+  // 必须投影：BoxGeometry 默认 castShadow=false，阳光会从屋顶直接漏进室内，
+  // 在对面墙和沙发上打出一整片"没有来由"的亮区（那片斜向明暗分界就是它）。
+  ceil.castShadow = true;
+  ROOT.add(ceil);
+}
+
+/* ---- 左墙 / 后墙 / 前墙 ---- */
+function wallBox(w, h, d, x, y, z, mat) {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat || MAT.wall);
+  m.position.set(x, y, z);
+  m.receiveShadow = true;
+  m.castShadow = true;   // 必须投影：否则阳光直接穿墙，室内会被均匀照亮、没有窗格光斑
+  ROOT.add(m);
+  return m;
+}
+// 每边都多量 2mm 钻进邻居里：接缝如果两面严格共面，掠射角下会炸出一串
+// Z-fighting 的白点（墙角与天花板边缘那两排"灯"），穿进去就不会共面，也不会留缝
+wallBox(WT, INNER.y1 + 0.002, ROOM.d + 0.004,
+        INNER.x0 - WT / 2, INNER.y1 / 2, 0);                                          // 左
+wallBox(ROOM.w + 0.004, INNER.y1 + 0.002, WT,
+        0, INNER.y1 / 2, INNER.z0 - WT / 2);                                          // 后
+wallBox(ROOM.w + 0.004, INNER.y1 + 0.002, WT,
+        0, INNER.y1 / 2, INNER.z1 + WT / 2);                                          // 前（镜头背后）
+
+/* ---- 踢脚线：遮住墙地接缝的阴影漏光，也是真实室内必备的细节 ---- */
+if (!new URLSearchParams(location.search).has('nobase')) {
+  const H = 0.092, T = 0.015;
+  const mat = new THREE.MeshStandardMaterial({
+    color: 0xc4bcac, roughness: 0.92, metalness: 0.0
+  });
+  const run = (w, d, x, z) => {
+    // 底面下沉 3mm 埋进地板：底面与地板顶面严格共面时，两者会在掠射角下
+    // 互抢深度，表现为墙根一排规则的白点（整幅画面里最扎眼的瑕疵）
+    const m = new THREE.Mesh(new THREE.BoxGeometry(w, H + 0.003, d), mat);
+    m.position.set(x, (H - 0.003) / 2, z);
+    m.castShadow = false;    // 贴墙薄条，投影只会在地板上留下脏边
+    m.receiveShadow = true;
+    ROOT.add(m);
+    return m;
+  };
+  // 穿进墙里 1.5mm（不是内缩）：内缩会留一道 1.5mm 的缝，那道缝在掠射角下
+  // 反而被投影成一串亮点，比共面还难看
+  run(ROOM.w, T, 0, INNER.z0 + T / 2 - 0.0015);       // 后墙
+  run(ROOM.w, T, 0, INNER.z1 - T / 2 + 0.0015);       // 前墙
+  run(T, ROOM.d, INNER.x0 + T / 2 - 0.0015, 0);       // 左墙
+  run(T, ROOM.d, INNER.x1 - T / 2 + 0.0015, 0);       // 右墙（窗台在 0.14m 之上，不冲突）
+}
+// 左墙 + 后墙的室内面额外铺一层，修正 UV 方向
+{
+  const left = new THREE.Mesh(new THREE.PlaneGeometry(ROOM.d, INNER.y1), MAT.wall);
+  left.rotation.y = Math.PI / 2;
+  left.position.set(INNER.x0 + 0.001, INNER.y1 / 2, 0);
+  left.receiveShadow = true;
+  ROOT.add(left);
+
+  const back = new THREE.Mesh(new THREE.PlaneGeometry(ROOM.w, INNER.y1), MAT.wall);
+  back.position.set(0, INNER.y1 / 2, INNER.z0 + 0.001);
+  back.receiveShadow = true;
+  ROOT.add(back);
+}
+
+/* ---- 窗墙（x = +4），四块拼出窗洞 ---- */
+{
+  const xC = INNER.x1 + WT / 2;
+  // 洞左侧
+  const wL = WIN.z0 - INNER.z0;
+  wallBox(WT, INNER.y1, wL, xC, INNER.y1 / 2, (INNER.z0 + WIN.z0) / 2);
+  // 洞右侧
+  const wR = INNER.z1 - WIN.z1;
+  wallBox(WT, INNER.y1, wR, xC, INNER.y1 / 2, (WIN.z1 + INNER.z1) / 2);
+  // 洞下方
+  wallBox(WT, WIN.y0, WIN.z1 - WIN.z0, xC, WIN.y0 / 2, (WIN.z0 + WIN.z1) / 2);
+  // 洞上方
+  const topH = INNER.y1 - WIN.y1;
+  wallBox(WT, topH, WIN.z1 - WIN.z0, xC, WIN.y1 + topH / 2, (WIN.z0 + WIN.z1) / 2);
+
+  // 室内侧饰面（让窗洞边缘有干净的收口）
+  const trimMat = new THREE.MeshStandardMaterial({ color: 0xf0ebe1, roughness: 0.79, metalness: 0.0 });
+  const t = 0.012;
+  // 洞口内侧四边
+  const jamb = (w, h, d, y, z) => {
+    const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), trimMat);
+    m.position.set(INNER.x1 - 0.008, y, z);
+    m.castShadow = false; m.receiveShadow = true;
+    ROOT.add(m);
+  };
+  jamb(0.028, 0.02, WIN.z1 - WIN.z0, WIN.y0 + 0.01, (WIN.z0 + WIN.z1) / 2);        // 下
+  jamb(0.028, 0.02, WIN.z1 - WIN.z0, WIN.y1 - 0.01, (WIN.z0 + WIN.z1) / 2);        // 上
+  jamb(0.028, WIN.y1 - WIN.y0, 0.02, (WIN.y0 + WIN.y1) / 2, WIN.z0 + 0.01);        // 左
+  jamb(0.028, WIN.y1 - WIN.y0, 0.02, (WIN.y0 + WIN.y1) / 2, WIN.z1 - 0.01);        // 右
+}
+
+/* ---- 踢脚线 ---- */
+{
+  const skirtMat = new THREE.MeshStandardMaterial({ color: 0x2a2622, roughness: 0.55, metalness: 0.0, envMapIntensity: 0.5 });
+  const sh = 0.085, st = 0.014;
+  const mkSkirt = (w, d, x, z, rotY) => {
+    const g = rbox(w, sh, d, 0.0035, 2);
+    const m = new THREE.Mesh(g, skirtMat);
+    m.position.set(x, sh / 2, z);
+    m.rotation.y = rotY || 0;
+    m.castShadow = false; m.receiveShadow = true;
+    ROOT.add(m);
+  };
+  mkSkirt(0.014, ROOM.d - 0.02, INNER.x0 + st / 2, 0);                        // 左墙
+  mkSkirt(ROOM.w - 0.02, 0.014, 0, INNER.z0 + st / 2);                        // 后墙
+  mkSkirt(ROOM.w - 0.02, 0.014, 0, INNER.z1 - st / 2);                        // 前墙
+  mkSkirt(0.014, WIN.z0 - INNER.z0 - 0.02, INNER.x1 - st / 2, (INNER.z0 + WIN.z0) / 2);      // 窗墙左段
+  mkSkirt(0.014, INNER.z1 - WIN.z1 - 0.02, INNER.x1 - st / 2, (WIN.z1 + INNER.z1) / 2);      // 窗墙右段
+}
+
+/* ---- 窗台（大理石板，接收主光，是画面里最亮的一块硬表面） ---- */
+{
+  const stone = new THREE.MeshStandardMaterial({
+    color: 0xf2eee6, roughness: 0.28, metalness: 0.0, envMapIntensity: 0.8,
+  });
+  const sill = new THREE.Mesh(rbox(0.30, 0.030, WIN.z1 - WIN.z0 + 0.30, 0.006, 2), stone);
+  sill.position.set(INNER.x1 - 0.11, WIN.y0 - 0.015, (WIN.z0 + WIN.z1) / 2);
+  sill.castShadow = true;
+  sill.receiveShadow = true;
+  ROOT.add(sill);
+}
+
+/* ---- 窗户：深色铝框 + 竖梃 + 玻璃 ---- */
+{
+  const fx = INNER.x1 + 0.02;          // 窗框所在平面
+  const fw = WIN.z1 - WIN.z0;          // 3.70
+  const fh = WIN.y1 - WIN.y0;          // 2.60
+  const frameMat = MAT.metalDark;
+  const bar = (w, h, d, y, z) => {
+    const m = new THREE.Mesh(rbox(w, h, d, 0.004, 2), frameMat);
+    m.position.set(fx, y, z);
+    m.castShadow = true; m.receiveShadow = true;
+    ROOT.add(m);
+    return m;
+  };
+  const postW = 0.055, postD = 0.085;
+  // 外框
+  bar(postD, postW, fw + 0.02, WIN.y0 + postW / 2, (WIN.z0 + WIN.z1) / 2);            // 下
+  bar(postD, postW, fw + 0.02, WIN.y1 - postW / 2, (WIN.z0 + WIN.z1) / 2);            // 上
+  bar(postD, fh, postW, (WIN.y0 + WIN.y1) / 2, WIN.z0 + postW / 2);                   // 左
+  bar(postD, fh, postW, (WIN.y0 + WIN.y1) / 2, WIN.z1 - postW / 2);                   // 右
+  // 竖梃：把 3.7m 分成 3 格
+  const innerW = fw - postW * 2;
+  for (let i = 1; i < 3; i++) {
+    const z = WIN.z0 + postW + (innerW / 3) * i;
+    bar(postD * 0.8, fh - postW * 2, 0.038, (WIN.y0 + WIN.y1) / 2, z);
+  }
+  // 横梃：一条，位于视线高度偏上
+  bar(postD * 0.8, 0.034, innerW, 1.92, (WIN.z0 + WIN.z1) / 2);
+
+  // 玻璃（三片）
+  const glassGeo = new THREE.PlaneGeometry(innerW / 3 - 0.02, fh - postW * 2 - 0.02);
+  for (let i = 0; i < 3; i++) {
+    const z = WIN.z0 + postW + (innerW / 3) * (i + 0.5);
+    const gm = new THREE.Mesh(glassGeo, MAT.glass);
+    gm.rotation.y = -Math.PI / 2;
+    gm.position.set(fx - 0.012, (WIN.y0 + WIN.y1) / 2, z);
+    gm.renderOrder = 4;
+    ROOT.add(gm);
+    REFS.glass.push(gm);
+  }
+
+  // 窗框与墙之间的密封胶条
+  const seal = new THREE.MeshStandardMaterial({ color: 0x1a1a1c, roughness: 0.9, metalness: 0.0 });
+  const sealGeo = new THREE.BoxGeometry(0.02, fh + 0.06, fw + 0.06);
+  const sg = new THREE.Mesh(sealGeo, seal);
+  sg.position.set(fx + 0.03, (WIN.y0 + WIN.y1) / 2, (WIN.z0 + WIN.z1) / 2);
+  sg.visible = false; // 结构上存在，视觉上被框挡住；保持关闭以免遮挡体积光
+  ROOT.add(sg);
+}
+
+/* ---- 窗外：过曝的天空板 ---- */
+{
+  const sky = new THREE.Mesh(new THREE.PlaneGeometry(20, 12), MAT.windowSky);
+  sky.rotation.y = -Math.PI / 2;
+  sky.position.set(7.6, 2.3, 0.0);
+  sky.castShadow = false;
+  sky.receiveShadow = false;
+  ROOT.add(sky);
+  REFS.sky = sky;
+}
+
+/* ---- 窗帘（两片，带褶皱） ---- */
+{
+  const curtainMat = cloneWithRepeat(MAT.curtain, 3.2, 6.0);
+
+  // —— 亚麻透光 ——
+  // 真实窗帘逆光时，褶皱"凸起"（离观察者近、布面更薄）的地方会透出金光，
+  // "凹陷"处因为布料堆叠而变暗。这里没有厚度可以采样，于是把几何折叠偏移
+  // position.z 当作薄厚的代理：凸处薄、凹处厚。
+  // 这一层是加在 tonemapping 之前的 emissive 项，所以会被正确地压进高光里。
+  const curtainSun = { value: SUN_DIR.clone() };
+  const curtainBack = { value: 0.13 };
+  curtainMat.onBeforeCompile = (shader) => {
+    shader.uniforms.uCurtainSun = curtainSun;
+    shader.uniforms.uCurtainBack = curtainBack;
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying float vFoldZ;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvFoldZ = position.z;');
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', `#include <common>
+        varying float vFoldZ;
+        uniform vec3 uCurtainSun;
+        uniform float uCurtainBack;`)
+      .replace('#include <tonemapping_fragment>', `
+        {
+          // 背光强度：SUN_DIR 是"光传播方向"，所以法线与它同向 = 该表面背对光源。
+          // 双面材质必须按 gl_FrontFacing 翻法线，否则从室内看窗帘永远是"正面"。
+          vec3 N = normalize(vNormal) * (gl_FrontFacing ? 1.0 : -1.0);
+          vec3 L = normalize((viewMatrix * vec4(normalize(uCurtainSun), 0.0)).xyz);
+          float back = pow(max(0.0, dot(N, L)), 1.7);
+          // 几何 z 往 +z 是朝室内（褶皱凸起、被拉伸变薄），往 -z 是凹陷堆叠变厚
+          float thin = smoothstep(-0.020, 0.062, vFoldZ);
+          gl_FragColor.rgb += uCurtainBack * back * (0.22 + 0.78 * thin)
+                              * vec3(1.00, 0.86, 0.66);
+        }
+        #include <tonemapping_fragment>`);
+  };
+
+  const railMat = MAT.metalDark;
+
+  // 窗帘杆
+  const rail = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.012, 4.6, 16), railMat);
+  rail.rotation.x = Math.PI / 2;
+  rail.position.set(INNER.x1 - 0.20, 2.88, 0.05);
+  rail.castShadow = true;
+  ROOT.add(rail);
+
+  // 两端装饰头
+  [-2.25, 2.35].forEach((z) => {
+    const knob = new THREE.Mesh(new THREE.SphereGeometry(0.026, 16, 12), railMat);
+    knob.position.set(INNER.x1 - 0.20, 2.88, z);
+    knob.castShadow = true;
+    ROOT.add(knob);
+  });
+
+  const mkCurtain = (z, w, foldSeed) => {
+    const h = 2.84;
+    const geo = makeCurtainGeometry(w, h, 40, 24, 3.0, 0.055, foldSeed);
+    const m = new THREE.Mesh(geo, curtainMat);
+    m.rotation.y = -Math.PI / 2;
+    m.position.set(INNER.x1 - 0.235, h / 2 + 0.03, z);
+    m.castShadow = true;
+    m.receiveShadow = true;
+    ROOT.add(m);
+    return m;
+  };
+  const c1 = mkCurtain(-2.36, 0.52, 0.6);
+  const c2 = mkCurtain(1.56, 0.34, 2.3);
+  REFS.curtains = [c1, c2];
+}
+
+/* =====================================================================
+   11.  家具
+   ===================================================================== */
+
+/* ---- 11.1 沙发（布艺，朝 +Z） ---- */
+function buildSofa() {
+  const g = new THREE.Group();
+  const fab = cloneWithRepeat(MAT.fabric, 3.0, 3.0);
+  const fabSoft = cloneWithRepeat(MAT.fabric, 1.4, 1.4);
+  fabSoft.color = new THREE.Color(0xb9ae9c);
+
+  const W = 2.36, D = 0.96;
+
+  // 底座
+  const base = new THREE.Mesh(rbox(W, 0.34, D, 0.045, 4), fab);
+  base.position.y = 0.29;
+  base.castShadow = base.receiveShadow = true;
+  g.add(base);
+
+  // 座垫
+  for (let i = 0; i < 2; i++) {
+    const c = new THREE.Mesh(rbox(1.08, 0.155, 0.84, 0.048, 3), fab);
+    c.position.set(i === 0 ? -0.555 : 0.555, 0.515, 0.035);
+    c.rotation.z = (i === 0 ? 1 : -1) * 0.006;
+    c.castShadow = c.receiveShadow = true;
+    g.add(c);
+  }
+
+  // 靠背
+  const back = new THREE.Mesh(rbox(W, 0.64, 0.26, 0.065, 4), fab);
+  back.position.set(0, 0.66, -0.35);
+  back.rotation.x = -0.045;
+  back.castShadow = back.receiveShadow = true;
+  g.add(back);
+
+  // 靠垫
+  for (let i = 0; i < 2; i++) {
+    const c = new THREE.Mesh(rbox(1.03, 0.44, 0.17, 0.062, 3), fab);
+    c.position.set(i === 0 ? -0.545 : 0.545, 0.70, -0.205);
+    c.rotation.x = -0.16;
+    c.rotation.z = (i === 0 ? 1 : -1) * 0.012;
+    c.castShadow = c.receiveShadow = true;
+    g.add(c);
+  }
+
+  // 扶手
+  for (let i = 0; i < 2; i++) {
+    const a = new THREE.Mesh(rbox(0.22, 0.50, D, 0.062, 4), fab);
+    a.position.set(i === 0 ? -(W / 2 - 0.11) : (W / 2 - 0.11), 0.585, 0.0);
+    a.castShadow = a.receiveShadow = true;
+    g.add(a);
+  }
+
+  // 抱枕
+  const pillowCols = [0x8f4f3c, 0x3e4a52];
+  const pillowPos = [
+    { x: -0.78, z: -0.13, ry: 0.18, c: 0 },
+    { x: 0.80, z: -0.10, ry: -0.22, c: 1 },
+  ];
+  pillowPos.forEach((p) => {
+    const mat = cloneWithRepeat(MAT.fabric, 1.2, 1.2);
+    mat.color = new THREE.Color(pillowCols[p.c]);
+    mat.sheen = 0.7;
+    const pil = new THREE.Mesh(rbox(0.42, 0.42, 0.15, 0.075, 4), mat);
+    pil.position.set(p.x, 0.70, p.z);
+    pil.rotation.set(-0.28, p.ry, 0.10);
+    pil.castShadow = pil.receiveShadow = true;
+    g.add(pil);
+  });
+
+  // 腿：锥形黄铜
+  const legGeo = new THREE.CylinderGeometry(0.017, 0.011, 0.12, 12);
+  for (let sx = -1; sx <= 1; sx += 2) {
+    for (let sz = -1; sz <= 1; sz += 2) {
+      const leg = new THREE.Mesh(legGeo, MAT.brass);
+      leg.position.set(sx * (W / 2 - 0.16), 0.06, sz * (D / 2 - 0.16));
+      leg.castShadow = true;
+      g.add(leg);
+    }
+  }
+
+  return g;
+}
+
+/* ---- 11.2 茶几 ---- */
+function buildCoffeeTable() {
+  const g = new THREE.Group();
+  const walnut = cloneWithRepeat(MAT.walnut, 1.2, 0.7);
+
+  const top = new THREE.Mesh(rbox(1.32, 0.045, 0.68, 0.013, 3), walnut);
+  top.position.y = 0.415;
+  top.castShadow = top.receiveShadow = true;
+  g.add(top);
+
+  // 桌面下沿的一圈内收（视觉上的"悬浮"感）
+  const apron = new THREE.Mesh(rbox(1.22, 0.05, 0.60, 0.012, 2), walnut);
+  apron.position.y = 0.375;
+  apron.castShadow = apron.receiveShadow = true;
+  g.add(apron);
+
+  // 下层板
+  const lower = new THREE.Mesh(rbox(1.14, 0.022, 0.54, 0.008, 2), walnut);
+  lower.position.y = 0.145;
+  lower.castShadow = lower.receiveShadow = true;
+  g.add(lower);
+
+  // 细金属腿
+  const legGeo = new THREE.CylinderGeometry(0.0125, 0.0125, 0.39, 10);
+  for (let sx = -1; sx <= 1; sx += 2) {
+    for (let sz = -1; sz <= 1; sz += 2) {
+      const leg = new THREE.Mesh(legGeo, MAT.metalDark);
+      leg.position.set(sx * 0.60, 0.196, sz * 0.29);
+      leg.castShadow = true;
+      g.add(leg);
+    }
+  }
+  return g;
+}
+
+/* ---- 11.3 地毯 ---- */
+function buildRug() {
+  const geo = rbox(3.95, 0.014, 3.05, 0.007, 2);
+  const m = new THREE.Mesh(geo, cloneWithRepeat(MAT.rug, 2.6, 2.0));
+  m.position.y = 0.008;
+  m.receiveShadow = true;
+  m.castShadow = false;
+  return m;
+}
+
+/* ---- 11.4 书架 + 书 ---- */
+const BOOK_MATS = [
+  0x6d3f2c, 0x2f3c48, 0x7d6a50, 0x44543f, 0x8a5341,
+  0x2b2f35, 0x8e7d64, 0x6b4149, 0x55636a, 0x9a8260,
+].map((c) => new THREE.MeshStandardMaterial({
+  color: c, roughness: 0.72, metalness: 0.0, envMapIntensity: 0.35,
+}));
+
+function addBookRow(parent, xStart, xEnd, yBase, zCenter, depth, r) {
+  let x = xStart;
+  let guard = 0;
+  while (x < xEnd - 0.028 && guard++ < 80) {
+    const w = 0.018 + r() * 0.030;
+    const h = 0.185 + r() * 0.105;
+    const d = depth * (0.72 + r() * 0.24);
+    if (x + w > xEnd) break;
+
+    const geo = rbox(w, h, d, 0.0012, 1);
+    const m = new THREE.Mesh(geo, BOOK_MATS[Math.floor(r() * BOOK_MATS.length)]);
+    const lean = r() < 0.12 ? (r() - 0.5) * 0.22 : 0;
+    m.position.set(x + w / 2, yBase + h / 2 + Math.abs(Math.sin(lean)) * w * 0.5, zCenter + (r() - 0.5) * 0.012);
+    m.rotation.z = lean;
+    m.castShadow = true;
+    m.receiveShadow = true;
+    parent.add(m);
+    x += w + 0.0015 + r() * 0.004;
+  }
+  // 最后一叠横放的书
+  if (r() < 0.55) {
+    const stackH = 0.055 + r() * 0.03;
+    const sw = 0.19 + r() * 0.05;
+    const sd = 0.15 + r() * 0.04;
+    let yy = yBase;
+    for (let i = 0; i < 3; i++) {
+      const th = stackH * (0.8 + r() * 0.5);
+      const b = new THREE.Mesh(rbox(sw * (1 - i * 0.05), th, sd, 0.0015, 1), BOOK_MATS[Math.floor(r() * BOOK_MATS.length)]);
+      b.position.set(x + sw / 2 + 0.01, yy + th / 2, zCenter + (r() - 0.5) * 0.01);
+      b.rotation.y = (r() - 0.5) * 0.12;
+      b.castShadow = true;
+      b.receiveShadow = true;
+      parent.add(b);
+      yy += th;
+    }
+  }
+}
+
+function buildBookshelf() {
+  const g = new THREE.Group();
+  const walnut = cloneWithRepeat(MAT.walnut, 1.6, 0.4);
+  const W = 2.92, H = 2.06, D = 0.34, T = 0.032;
+  const r = makeRandom(31337);
+
+  // 侧板
+  for (let s = -1; s <= 1; s += 2) {
+    const side = new THREE.Mesh(rbox(T, H, D, 0.004, 2), walnut);
+    side.position.set(s * (W / 2 - T / 2), H / 2, 0);
+    side.castShadow = side.receiveShadow = true;
+    g.add(side);
+  }
+  // 顶 / 底
+  for (let i = 0; i < 2; i++) {
+    const y = i === 0 ? T / 2 : H - T / 2;
+    const b = new THREE.Mesh(rbox(W, T, D, 0.004, 2), walnut);
+    b.position.set(0, y, 0);
+    b.castShadow = b.receiveShadow = true;
+    g.add(b);
+  }
+  // 背板
+  // 背板：不能做成纯黑——层板在它上面投的阴影会比背板本身还黑，
+  // 在阳光下会形成一条硬邦邦的黑带，看起来像几何撕裂而不是光影。
+  const backP = new THREE.Mesh(rbox(W, H, 0.014, 0.002, 1),
+    new THREE.MeshStandardMaterial({ color: 0x6b5340, roughness: 0.78, metalness: 0.0, envMapIntensity: 0.55 }));
+  backP.position.set(0, H / 2, -D / 2 + 0.007);
+  // 背板不接收阴影：层板深 0.34m，阳光几乎平行于层板，投在背板上的影子能拉出
+  // 0.8m 高、边缘锐利的黑带，看起来像几何撕裂。真实照片里书架内部是柔和的
+  // 暗部渐变，不是硬阴影——这里宁可不物理，也要为观感让路。
+  backP.receiveShadow = false;
+  g.add(backP);
+
+  // 隔板 + 填书。厚度从 0.028 压到 0.020：14° 低角度下影子长度 ≈ 厚度/tan(14°)，
+  // 0.028 会在背板上拉出 11cm 宽的黑带
+  const shelfYs = [0.50, 1.00, 1.50];
+  shelfYs.forEach((y) => {
+    const b = new THREE.Mesh(rbox(W - T * 2, 0.020, D - 0.02, 0.004, 2), walnut);
+    b.position.set(0, y, 0);
+    // 层板不投影：层板几乎与阳光平行，影子会沿 z 拉出 0.8m 宽、边缘锐利的
+    // 黑带铺满整个背板，看起来像几何撕裂而不是光影。书架轮廓的影子由侧板与
+    // 顶板负责，视觉上完全够用。
+    b.castShadow = false;
+    b.receiveShadow = true;
+    g.add(b);
+  });
+
+  const levels = [
+    { y: T, top: 0.50 - 0.014 },
+    { y: 0.50 + 0.014, top: 1.00 - 0.014 },
+    { y: 1.00 + 0.014, top: 1.50 - 0.014 },
+    { y: 1.50 + 0.014, top: H - T },
+  ];
+  levels.forEach((lv, idx) => {
+    // 每层分 2-3 段，留出空档摆摆件
+    const segs = idx === 1 ? [[-1.22, -0.62], [-0.10, 0.92]] : [[-1.22, 1.22]];
+    segs.forEach(([a, b]) => {
+      addBookRow(g, a, b, lv.y + 0.004, 0.02, D - 0.06, r);
+    });
+  });
+
+  // 书架上的一些摆件
+  const vaseMat = MAT.ceramic;
+  const vase = new THREE.Mesh(new THREE.LatheGeometry([
+    new THREE.Vector2(0.001, 0), new THREE.Vector2(0.055, 0.004),
+    new THREE.Vector2(0.075, 0.055), new THREE.Vector2(0.062, 0.145),
+    new THREE.Vector2(0.034, 0.19), new THREE.Vector2(0.030, 0.21),
+    new THREE.Vector2(0.001, 0.212),
+  ], 40), vaseMat);
+  vase.position.set(-0.85, 1.514, 0.03);
+  vase.castShadow = vase.receiveShadow = true;
+  g.add(vase);
+
+  // 一摞横放的书做压重
+  const stackY = 1.514 + 0.212;
+  const stack = new THREE.Mesh(rbox(0.24, 0.035, 0.18, 0.002, 1), BOOK_MATS[3]);
+  stack.position.set(-0.85, 1.514 + 0.238, 0.03);
+  stack.castShadow = true;
+  g.add(stack);
+
+  // 最上层的一个小雕塑（球体 + 底座）
+  const sculptBase = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.055, 0.012, 24), MAT.metalDark);
+  sculptBase.position.set(0.42, 2.04 - 0.014 - 0.006, 0.02);
+  sculptBase.castShadow = true;
+  g.add(sculptBase);
+  const sculpt = new THREE.Mesh(new THREE.SphereGeometry(0.058, 24, 18), MAT.brass);
+  sculpt.position.set(0.42, 2.04 - 0.014 + 0.048, 0.02);
+  sculpt.castShadow = true;
+  g.add(sculpt);
+
+  /* 书架内部一律不接收阴影。
+     实测：顶板/层板深 0.34m，阳光几乎平行于层板，在背板与书本上投出一条
+     0.8m 高、边缘锐利的斜黑带（`?noshadow` 对照确认）。真实照片里书架内部
+     是柔和的暗部渐变，不会有这种硬边。书架整体对外仍然投影（castShadow 保留），
+     只是内部不再自遮挡出黑带——为观感让路的取舍。 */
+  g.traverse((o) => { if (o.isMesh) { o.receiveShadow = false; } });
+
+  return g;
+}
+
+/* ---- 11.5 落地灯 ---- */
+function buildFloorLamp() {
+  const g = new THREE.Group();
+  const metal = MAT.metalDark;
+
+  const base = new THREE.Mesh(new THREE.CylinderGeometry(0.155, 0.165, 0.026, 40), metal);
+  base.position.y = 0.013;
+  base.castShadow = base.receiveShadow = true;
+  g.add(base);
+
+  const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.0115, 0.0115, 1.46, 16), metal);
+  stem.position.y = 0.026 + 0.73;
+  stem.castShadow = true;
+  g.add(stem);
+
+  // 灯罩：略微锥形的开口圆柱
+  const shadeMat = MAT.shade;
+  const shade = new THREE.Mesh(new THREE.CylinderGeometry(0.135, 0.195, 0.30, 48, 1, true), shadeMat);
+  shade.position.y = 1.49;
+  shade.castShadow = true;
+  shade.receiveShadow = false;
+  g.add(shade);
+
+  // 灯罩上下金属环
+  const ringTop = new THREE.Mesh(new THREE.TorusGeometry(0.135, 0.007, 8, 40), metal);
+  ringTop.rotation.x = Math.PI / 2;
+  ringTop.position.y = 1.64;
+  ringTop.castShadow = true;
+  g.add(ringTop);
+  const ringBot = new THREE.Mesh(new THREE.TorusGeometry(0.195, 0.007, 8, 40), metal);
+  ringBot.rotation.x = Math.PI / 2;
+  ringBot.position.y = 1.34;
+  ringBot.castShadow = true;
+  g.add(ringBot);
+
+  // 灯泡（真正发光的小球，bloom 的主要来源之一）
+  const bulbMat = new THREE.MeshStandardMaterial({
+    color: 0x000000, emissive: new THREE.Color(0xffc580), emissiveIntensity: 14.0,
+    roughness: 0.4, metalness: 0.0,
+  });
+  const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.038, 24, 16), bulbMat);
+  bulb.position.y = 1.47;
+  g.add(bulb);
+
+  return g;
+}
+
+/* ---- 11.6 茶几上的小台灯 ---- */
+function buildTableLamp() {
+  const g = new THREE.Group();
+  const metal = MAT.metalDark;
+
+  const base = new THREE.Mesh(new THREE.CylinderGeometry(0.075, 0.085, 0.018, 32), MAT.ceramic);
+  base.position.y = 0.009;
+  base.castShadow = base.receiveShadow = true;
+  g.add(base);
+
+  const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.008, 0.008, 0.26, 12), metal);
+  stem.position.y = 0.148;
+  stem.castShadow = true;
+  g.add(stem);
+
+  const shade = new THREE.Mesh(new THREE.CylinderGeometry(0.088, 0.125, 0.18, 40, 1, true), MAT.shade);
+  shade.position.y = 0.36;
+  shade.castShadow = true;
+  g.add(shade);
+
+  const ring = new THREE.Mesh(new THREE.TorusGeometry(0.088, 0.0045, 8, 32), metal);
+  ring.rotation.x = Math.PI / 2;
+  ring.position.y = 0.45;
+  g.add(ring);
+
+  const bulb = new THREE.Mesh(
+    new THREE.SphereGeometry(0.026, 20, 14),
+    new THREE.MeshStandardMaterial({ color: 0x000000, emissive: 0xffb972, emissiveIntensity: 12.0 })
+  );
+  bulb.position.y = 0.352;
+  g.add(bulb);
+
+  return g;
+}
+
+/* ---- 11.7 植物（龟背竹式：叶片用程序化 alpha 贴图） ---- */
+function buildPlant(seed) {
+  const g = new THREE.Group();
+  const r = makeRandom(seed);
+
+  // 花盆
+  const potProfile = [
+    new THREE.Vector2(0.001, 0.0),
+    new THREE.Vector2(0.150, 0.0),
+    new THREE.Vector2(0.162, 0.012),
+    new THREE.Vector2(0.185, 0.15),
+    new THREE.Vector2(0.198, 0.30),
+    new THREE.Vector2(0.202, 0.325),
+    new THREE.Vector2(0.190, 0.336),
+    new THREE.Vector2(0.184, 0.30),
+    new THREE.Vector2(0.172, 0.16),
+    new THREE.Vector2(0.156, 0.03),
+  ];
+  const pot = new THREE.Mesh(new THREE.LatheGeometry(potProfile, 48), MAT.terracotta);
+  pot.castShadow = pot.receiveShadow = true;
+  g.add(pot);
+
+  const soil = new THREE.Mesh(new THREE.CylinderGeometry(0.183, 0.183, 0.02, 40), MAT.soil);
+  soil.position.y = 0.316;
+  soil.receiveShadow = true;
+  g.add(soil);
+
+  // 主干
+  const trunkMat = new THREE.MeshStandardMaterial({ color: 0x5a4a34, roughness: 0.85, metalness: 0.0 });
+  const trunkCurve = new THREE.CatmullRomCurve3([
+    new THREE.Vector3(0, 0.30, 0),
+    new THREE.Vector3(0.02, 0.62, 0.01),
+    new THREE.Vector3(-0.01, 0.92, 0.0),
+    new THREE.Vector3(0.015, 1.16, -0.01),
+  ]);
+  const trunk = new THREE.Mesh(new THREE.TubeGeometry(trunkCurve, 12, 0.018, 8, false), trunkMat);
+  trunk.castShadow = true;
+  g.add(trunk);
+
+  // 叶片
+  const leafGeoBase = new THREE.PlaneGeometry(0.34, 0.46, 4, 6);
+  {
+    const p = leafGeoBase.attributes.position;
+    for (let i = 0; i < p.count; i++) {
+      const x = p.getX(i), y = p.getY(i);
+      // 沿宽度方向卷曲 + 沿长度方向下垂
+      p.setZ(i, (x * x) * 1.7 - Math.pow((y + 0.23) / 0.46, 2) * 0.045);
+    }
+    leafGeoBase.computeVertexNormals();
+  }
+
+  const leafCount = 11;
+  for (let i = 0; i < leafCount; i++) {
+    const t = 0.18 + 0.82 * (i / leafCount);
+    const base = trunkCurve.getPoint(t);
+    const ang = i * 2.399963 + r() * 0.5;    // 黄金角分布
+    const rad = 0.10 + r() * 0.20;
+    const height = 0.02 + r() * 0.12;
+
+    const holder = new THREE.Group();
+    holder.position.set(base.x, base.y + height * 0.2, base.z);
+    holder.rotation.y = ang;
+    holder.rotation.z = (r() - 0.5) * 0.22;
+
+    // 叶柄
+    const petiole = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.004, 0.003, 0.16 + r() * 0.10, 6),
+      trunkMat
+    );
+    petiole.rotation.z = -Math.PI / 2 + 0.55 + r() * 0.3;
+    petiole.position.set(0.09, 0.035, 0);
+    petiole.castShadow = true;
+    holder.add(petiole);
+
+    const leaf = new THREE.Mesh(leafGeoBase, MAT.leaf);
+    leaf.scale.setScalar(0.62 + r() * 0.52);
+    leaf.position.set(0.17 + rad * 0.5, 0.075 + r() * 0.06, 0);
+    leaf.rotation.set(-Math.PI / 2 + 0.55 + (r() - 0.5) * 0.75, (r() - 0.5) * 0.7, (r() - 0.5) * 0.9);
+    leaf.castShadow = true;
+    leaf.receiveShadow = true;
+    holder.add(leaf);
+
+    g.add(holder);
+  }
+
+  return g;
+}
+
+/* ---- 11.8 挂画 ---- */
+function buildFramedArt(w, h) {
+  const g = new THREE.Group();
+  const frameMat = new THREE.MeshStandardMaterial({ color: 0x2b2620, roughness: 0.5, metalness: 0.1, envMapIntensity: 0.6 });
+  const t = 0.028, d = 0.030;
+  const mk = (ww, hh, x, y) => {
+    const m = new THREE.Mesh(rbox(ww, hh, d, 0.004, 2), frameMat);
+    m.position.set(x, y, 0);
+    m.castShadow = true; m.receiveShadow = true;
+    g.add(m);
+  };
+  mk(w, t, 0, h / 2 - t / 2);
+  mk(w, t, 0, -h / 2 + t / 2);
+  mk(t, h - t * 2, -w / 2 + t / 2, 0);
+  mk(t, h - t * 2, w / 2 - t / 2, 0);
+
+  const canvasMesh = new THREE.Mesh(new THREE.PlaneGeometry(w - t * 2 - 0.006, h - t * 2 - 0.006), MAT.art);
+  canvasMesh.position.z = d * 0.16;
+  canvasMesh.receiveShadow = true;
+  g.add(canvasMesh);
+
+  const backing = new THREE.Mesh(new THREE.BoxGeometry(w - 0.004, h - 0.004, 0.008), frameMat);
+  backing.position.z = -d * 0.25;
+  g.add(backing);
+  return g;
+}
+
+/* ---- 11.9 茶几小物 ---- */
+function buildTableProps() {
+  const g = new THREE.Group();
+
+  // 一摞书
+  const r = makeRandom(88991);
+  let y = 0.0;
+  const dims = [[0.30, 0.030, 0.22], [0.27, 0.026, 0.20], [0.24, 0.022, 0.19]];
+  dims.forEach(([w, h, d], i) => {
+    const b = new THREE.Mesh(rbox(w, h, d, 0.002, 1), BOOK_MATS[(i + 5) % BOOK_MATS.length]);
+    b.position.set(0, y + h / 2, 0);
+    b.rotation.y = (i - 1) * 0.045;
+    b.castShadow = true; b.receiveShadow = true;
+    g.add(b);
+    y += h;
+  });
+
+  // 陶瓷杯 + 杯碟
+  const cupGroup = new THREE.Group();
+  const saucer = new THREE.Mesh(new THREE.CylinderGeometry(0.062, 0.058, 0.008, 40), MAT.ceramic);
+  saucer.position.y = 0.004;
+  saucer.castShadow = saucer.receiveShadow = true;
+  cupGroup.add(saucer);
+
+  const cupProfile = [
+    new THREE.Vector2(0.001, 0.0),
+    new THREE.Vector2(0.030, 0.0),
+    new THREE.Vector2(0.034, 0.006),
+    new THREE.Vector2(0.042, 0.070),
+    new THREE.Vector2(0.041, 0.074),
+    new THREE.Vector2(0.0365, 0.070),
+    new THREE.Vector2(0.0315, 0.012),
+    new THREE.Vector2(0.001, 0.011),
+  ];
+  const cup = new THREE.Mesh(new THREE.LatheGeometry(cupProfile, 40), MAT.ceramic);
+  cup.position.y = 0.008;
+  cup.castShadow = cup.receiveShadow = true;
+  cupGroup.add(cup);
+
+  // 咖啡液面
+  const coffee = new THREE.Mesh(
+    new THREE.CircleGeometry(0.032, 32),
+    new THREE.MeshPhysicalMaterial({ color: 0x2a1508, roughness: 0.12, metalness: 0.0, clearcoat: 1.0 })
+  );
+  coffee.rotation.x = -Math.PI / 2;
+  coffee.position.y = 0.008 + 0.062;
+  cupGroup.add(coffee);
+
+  cupGroup.position.set(0.36, 0.4375, 0.12);
+  cupGroup.rotation.y = 0.7;
+  g.add(cupGroup);
+
+  // 小花瓶 + 干枝
+  const vaseProfile = [
+    new THREE.Vector2(0.001, 0),
+    new THREE.Vector2(0.042, 0),
+    new THREE.Vector2(0.050, 0.02),
+    new THREE.Vector2(0.052, 0.09),
+    new THREE.Vector2(0.030, 0.155),
+    new THREE.Vector2(0.026, 0.185),
+    new THREE.Vector2(0.030, 0.192),
+    new THREE.Vector2(0.024, 0.196),
+    new THREE.Vector2(0.001, 0.197),
+  ];
+  const vase = new THREE.Mesh(new THREE.LatheGeometry(vaseProfile, 40), MAT.ceramic);
+  vase.position.set(-0.36, 0.4375, -0.06);
+  vase.castShadow = vase.receiveShadow = true;
+  g.add(vase);
+
+  const twigMat = new THREE.MeshStandardMaterial({ color: 0x6b5a42, roughness: 0.9, metalness: 0.0 });
+  for (let i = 0; i < 5; i++) {
+    const a = i / 5 * Math.PI * 2 + 0.3;
+    const h = 0.28 + r() * 0.16;
+    const tw = new THREE.Mesh(new THREE.CylinderGeometry(0.0018, 0.0028, h, 5), twigMat);
+    tw.position.set(-0.36 + Math.cos(a) * 0.012, 0.4375 + 0.19 + h / 2, -0.06 + Math.sin(a) * 0.012);
+    tw.rotation.set(Math.cos(a) * 0.18, 0, -Math.sin(a) * 0.18);
+    tw.castShadow = true;
+    g.add(tw);
+  }
+
+  return g;
+}
+
+/* =====================================================================
+   12.  组装
+   ===================================================================== */
+
+/* ---- 12.0 接触阴影贴面 ----
+   UE5 的虚拟阴影贴图会在物体与地面的接触处压出几厘米的硬暗部。three 的
+   PCFSoft 做不到这个尺度 —— 2048 的贴图摊到 13m 上，一个 texel 就是 6mm，
+   再小的软组织不出来，于是所有家具都像"飘"在地板上。
+   这里用一张径向渐变的相乘贴面补这一层：只压暗、不加遮挡、不参与光照，
+   作用就是把"东西确实站在地上"这件事画出来。 */
+function addContactShadow(parent, x, z, w, d, y, strength = 1.0) {
+  const S = 256;
+  const c = makeCanvas(S);
+  const g = ctx2d(c);
+  const grad = g.createRadialGradient(S / 2, S / 2, 0, S / 2, S / 2, S * 0.5);
+  const mid = Math.round(255 - 185 * strength);
+  grad.addColorStop(0.00, 'rgb(26,24,22)');
+  grad.addColorStop(0.38, 'rgb(' + mid + ',' + (mid - 4) + ',' + (mid - 8) + ')');
+  grad.addColorStop(0.68, 'rgb(214,212,209)');
+  grad.addColorStop(1.00, 'rgb(255,255,255)');
+  g.fillStyle = grad;
+  g.fillRect(0, 0, S, S);
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.NoColorSpace;
+  tex.needsUpdate = true;
+
+  const mat = new THREE.MeshBasicMaterial({
+    map: tex,
+    blending: THREE.MultiplyBlending,
+    depthWrite: false,
+    toneMapped: false,
+  });
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(w, d), mat);
+  m.rotation.x = -Math.PI / 2;
+  m.position.set(x, y, z);
+  m.renderOrder = 3;
+  parent.add(m);
+  return m;
+}
+
+const sofa = buildSofa();
+sofa.position.set(-1.92, 0, -1.14);
+sofa.rotation.y = 0.0;
+ROOT.add(sofa);
+
+const rug = buildRug();
+rug.position.set(-1.90, 0.008, -0.30);
+ROOT.add(rug);
+
+const coffee = buildCoffeeTable();
+coffee.position.set(-1.92, 0, 0.44);
+ROOT.add(coffee);
+
+const props = buildTableProps();
+props.position.set(-1.92, 0.4375 - 0.0, 0.44);
+ROOT.add(props);
+
+const shelf = buildBookshelf();
+shelf.position.set(1.80, 0, -2.90 + 0.17 - 0.02);
+ROOT.add(shelf);
+
+const art = buildFramedArt(1.72, 0.66);
+art.position.set(1.80, 2.46, -2.895);
+ROOT.add(art);
+
+const lamp = buildFloorLamp();
+lamp.position.set(-0.52, 0, -2.36);
+ROOT.add(lamp);
+
+const tableLamp = buildTableLamp();
+tableLamp.position.set(-2.40, 0.4375, 0.24);
+ROOT.add(tableLamp);
+
+const plant = buildPlant(4242);
+plant.position.set(3.28, 0, 0.94);
+plant.rotation.y = -0.6;
+ROOT.add(plant);
+
+/* ---- 12.05 接触暗部：让每件家具真正"落地" ---- */
+addContactShadow(ROOT, -1.92, -1.14, 3.05, 1.62, 0.0115, 1.00);  // 沙发（在地毯上）
+addContactShadow(ROOT,  1.80, -2.78, 2.15, 0.86, 0.0038, 1.00);  // 书架
+addContactShadow(ROOT, -1.92,  0.44, 1.78, 1.12, 0.0115, 0.85);  // 茶几（在地毯上）
+addContactShadow(ROOT, -0.52, -2.36, 0.88, 0.88, 0.0038, 0.90);  // 落地灯
+addContactShadow(ROOT,  3.28,  0.94, 0.92, 0.92, 0.0038, 0.90);  // 花盆
+
+
+} // ===== end buildSceneContents() =====
+
+/* ---- 12.1 尘埃粒子 ----------------------------------------------------
+   只在"窗光棱柱"内生成：把候选点沿 -sunDir 反推回窗户所在平面，
+   若落点仍在窗洞矩形内，说明该点理论上能被阳光直射。
+   再用家具 AABB 做一次粗略剔除。
+   纯 CPU 几何裁剪，不读回 GPU 深度 —— 规避 WebGL2 readPixels 的兼容问题。
+   ---------------------------------------------------------------------- */
+const DUST = { points: null, count: 0 };
+
+function buildDust(sunDir) {
+  const rnd = makeRandom(20250);
+  const TARGET = 2400;
+  const pos = [], seeds = [], sizes = [];
+
+  // 窗洞（略内缩，避免贴着框）
+  const wIn = { x: 3.96, z0: -2.42, z1: 1.22, y0: 0.16, y1: 2.72 };
+  // 沿 -sunDir 前进时 x 的增加率
+  const invDx = 1 / (-sunDir.x);
+
+  // 家具包围盒 [x0,x1, y0,y1, z0,z1]
+  const boxes = [
+    [-3.20, -0.60, 0.00, 1.10, -1.78, -0.60],  // 沙发
+    [-2.68, -1.16, 0.42, 0.52, -0.12,  1.00],  // 茶几
+    [ 0.30,  3.38, 0.00, 2.14, -2.98, -2.50],  // 书架
+    [ 2.98,  3.62, 0.00, 1.64,  0.58,  1.28],  // 植物
+    [-0.88, -0.18, 0.00, 1.70, -2.72, -2.02],  // 落地灯
+    [-2.74, -2.04, 0.42, 0.88, -0.08,  0.56],  // 台灯
+  ];
+  const inBox = (x, y, z) => {
+    for (let i = 0; i < boxes.length; i++) {
+      const b = boxes[i];
+      if (x > b[0] && x < b[1] && y > b[2] && y < b[3] && z > b[4] && z < b[5]) return true;
+    }
+    return false;
+  };
+
+  let guard = 0;
+  while (pos.length / 3 < TARGET && guard++ < 300000) {
+    const x = -3.90 + rnd() * 7.82;
+    const y = 0.06 + Math.pow(rnd(), 0.78) * 2.80;
+    const z = -2.90 + rnd() * 5.80;
+
+    // 反推到窗户平面
+    const t = (wIn.x - x) * invDx;
+    if (t <= 0.06) continue;
+    const qy = y - sunDir.y * t;
+    const qz = z - sunDir.z * t;
+    if (qy < wIn.y0 || qy > wIn.y1 || qz < wIn.z0 || qz > wIn.z1) continue;
+    if (inBox(x, y, z)) continue;
+
+    pos.push(x, y, z);
+    seeds.push(rnd());
+    // 真实尘埃是亚毫米级 —— 在近处也只有几个像素，不能做成雪球
+    sizes.push(0.22 + Math.pow(rnd(), 2.6) * 0.95);
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.setAttribute('aSeed', new THREE.Float32BufferAttribute(seeds, 1));
+  geo.setAttribute('aSize', new THREE.Float32BufferAttribute(sizes, 1));
+
+  const mat = new THREE.ShaderMaterial({
+    uniforms: {
+      uTime: { value: 0 },
+      uSprite: { value: TEX.dust },
+      uColor: { value: new THREE.Color(0xffeacb) },
+      uIntensity: { value: 0.07 },
+      uPixelRatio: { value: renderer.getPixelRatio() },
+    },
+    vertexShader: /* glsl */`
+      attribute float aSeed;
+      attribute float aSize;
+      uniform float uTime;
+      uniform float uPixelRatio;
+      varying float vFade;
+
+      void main() {
+        vec3 p = position;
+        float t = uTime;
+        // 极缓慢的布朗漂移 —— 叠加两个不同频率的正弦，避免看出周期
+        p.x += sin(t * 0.110 + aSeed * 41.3) * 0.15 + sin(t * 0.037 + aSeed * 13.1) * 0.19;
+        p.y += sin(t * 0.073 + aSeed * 27.7) * 0.13 + sin(t * 0.021 + aSeed *  7.3) * 0.10;
+        p.z += cos(t * 0.097 + aSeed * 33.9) * 0.14 + cos(t * 0.043 + aSeed * 19.7) * 0.17;
+
+        vec4 mv = modelViewMatrix * vec4(p, 1.0);
+        gl_Position = projectionMatrix * mv;
+
+        // 近大远小 + 远近淡出
+        float dist = -mv.z;
+        gl_PointSize = aSize * uPixelRatio * (26.0 / max(dist, 0.35)) * 1.05;
+        vFade = smoothstep(0.35, 1.40, dist) * smoothstep(15.0, 4.0, dist);
+        // 缓慢闪烁，模拟颗粒进出焦平面
+        vFade *= 0.30 + 0.70 * (0.5 + 0.5 * sin(t * 0.85 + aSeed * 61.0));
+      }
+    `,
+    fragmentShader: /* glsl */`
+      uniform sampler2D uSprite;
+      uniform vec3 uColor;
+      uniform float uIntensity;
+      varying float vFade;
+
+      void main() {
+        vec4 s = texture2D(uSprite, gl_PointCoord);
+        float a = s.a * vFade * uIntensity;
+        if (a < 0.002) discard;
+        gl_FragColor = vec4(uColor * (0.55 + 0.90 * s.a), a);
+      }
+    `,
+    transparent: true,
+    depthWrite: false,
+    depthTest: true,
+    blending: THREE.AdditiveBlending,
+  });
+
+  const points = new THREE.Points(geo, mat);
+  points.frustumCulled = false;
+  points.renderOrder = 6;
+  ROOT.add(points);
+  DUST.points = points;
+  DUST.count = pos.length / 3;
+  return points;
+}
+
+
+/* =====================================================================
+   13.  光照
+   ===================================================================== */
+
+const SUN_POS    = new THREE.Vector3(10.80, 4.35, 7.90);
+const SUN_TARGET = new THREE.Vector3(0.00, 1.05, 0.00);
+/** 光线传播方向：由太阳指向室内，约 17.5° 仰角（低角度午后光） */
+const SUN_DIR = new THREE.Vector3().subVectors(SUN_TARGET, SUN_POS).normalize();
+
+const LIGHTS = {};
+
+function buildLights() {
+  /* —— 主光：低角度暖阳 —— */
+  const sun = new THREE.DirectionalLight(0xffd6a0, 3.55);
+  sun.position.copy(SUN_POS);
+  sun.target.position.copy(SUN_TARGET);
+  scene.add(sun.target);
+
+  sun.castShadow = true;
+  sun.shadow.mapSize.set(4096, 4096);
+
+  // 阴影相机紧贴房间：8m × 6m 的房间，斜向投影后 ±6.6m 足够覆盖
+  const sc = sun.shadow.camera;
+  sc.left = -6.6; sc.right = 6.6;
+  sc.top  =  6.6; sc.bottom = -6.6;
+  sc.near = 4.0;  sc.far = 26.0;     // 太阳在 ~14m 外，收紧深度范围换精度
+  sc.updateProjectionMatrix();
+
+  // bias 太小会在斜射光下留下等距的自阴影条纹，太大又会让阴影脱离物体（peter-panning）
+  sun.shadow.bias = -0.00045;    // 抑制自阴影条纹（shadow acne）
+  sun.shadow.normalBias = 0.012; // 不能超过窗梃宽度(38mm)：0.040 会把窗格从阴影里整个推走
+
+  scene.add(sun);
+  LIGHTS.sun = sun;
+
+  /* —— 天光 + 地面反弹：让阴影内部保留一点冷调细节 ——
+     午后阳光的色温很暖，但天空漫射一直是冷的。两者的比值决定了画面
+     "是否像一个真实的光照环境"：全暖会糊成一张旧照片，冷暖并存才有体积。 */
+  const hemi = new THREE.HemisphereLight(0x9db9dc, 0x2a1c11, 0.32);
+  scene.add(hemi);
+  LIGHTS.hemi = hemi;
+
+  /* —— 地板反弹（Lumen 的直觉近似）
+     真实室内，被照亮的木地板会把 20~30% 的能量反射回天花板和墙的下半部。
+     少了这一层，所有朝上的面都会发死；加上之后天花板与书架顶板才"透气"。
+     方向光在这里只是把这件事做得便宜：从下往上打，不参与阴影。 */
+  const bounce = new THREE.DirectionalLight(0xffc48a, 0.42);
+  bounce.position.set(0.4, -1.0, 0.2);
+  bounce.target.position.set(0.4, 1.6, 0.2);
+  scene.add(bounce.target);
+  scene.add(bounce);
+  LIGHTS.bounce = bounce;
+
+  /* —— 窗口反弹：窗光打到对侧墙后返回的冷白补光 —— */
+  const bounce2 = new THREE.DirectionalLight(0xcfe0f4, 0.28);
+  bounce2.position.set(-1.0, 1.4, 0.0);
+  bounce2.target.position.set(1.0, 1.4, 0.0);
+  scene.add(bounce2.target);
+  scene.add(bounce2);
+  LIGHTS.bounce2 = bounce2;
+
+  /* —— 书架内部补光
+     层板深 0.34m，阳光的 z 分量是 y 分量的 2.4 倍，所以每块层板都会在背板上
+     投出约 0.8m 高的影子——层板间距才 0.5m，影子把背板整片盖死。真实房间里
+     这部分由书本与背板之间的反复反弹填回来，探针网格（0.58m 间距）抓不到这么
+     小的尺度，只能补一盏不投影的弱光。强度刻意压到 1.6，过了就会"发亮"。 */
+  const shelfFill = new THREE.PointLight(0xffcf9e, 1.6, 3.6, 1.7);
+  shelfFill.position.set(1.80, 1.42, -2.06);
+  if (new URLSearchParams(location.search).has('noshelf')) shelfFill.intensity = 0;
+  scene.add(shelfFill);
+  LIGHTS.shelfFill = shelfFill;
+
+  /* —— 实用光源 1：落地灯 —— */
+  const lamp = new THREE.PointLight(0xffb678, 7.5, 8.0, 2.0);
+  lamp.position.set(-0.52, 1.47, -2.36);
+  scene.add(lamp);
+  LIGHTS.lamp = lamp;
+
+  /* —— 实用光源 2：茶几台灯 —— */
+  const tl = new THREE.PointLight(0xffb678, 4.5, 4.0, 2.0);
+  tl.position.set(-2.40, 0.80, 0.24);
+  scene.add(tl);
+  LIGHTS.tableLamp = tl;
+}
+
+/* =====================================================================
+   14.  太阳正交深度图 —— 体积光遮挡的可靠来源
+   为什么不直接用 three 的 shadow map：r160 的 PCFSoft 阴影贴图把深度
+   打包进 RGBA（packDepthToRGBA），无法在自定义 shader 里稳定解包；
+   而 orthogonal 相机的深度是线性的，单独渲染一张 DepthTexture 既精确又便宜。
+   场景是静态的，因此只在初始化时渲染一次。
+   ===================================================================== */
+
+const SUN_MAP_SIZE = 4096;   // 3.3mm/texel：窗框 55mm 覆盖 17 texel，边缘才立得住
+const sunCam = new THREE.OrthographicCamera(-6.8, 6.8, 6.8, -6.8, 1.0, 34.0);
+sunCam.position.copy(SUN_POS);
+sunCam.lookAt(SUN_TARGET);
+sunCam.updateMatrixWorld(true);
+sunCam.updateProjectionMatrix();
+
+const sunRT = new THREE.WebGLRenderTarget(SUN_MAP_SIZE, SUN_MAP_SIZE, {
+  depthBuffer: true,
+  depthTexture: new THREE.DepthTexture(SUN_MAP_SIZE, SUN_MAP_SIZE, THREE.UnsignedIntType),
+  minFilter: THREE.NearestFilter,
+  magFilter: THREE.NearestFilter,
+  generateMipmaps: false,
+});
+sunRT.depthTexture.minFilter = THREE.NearestFilter;
+sunRT.depthTexture.magFilter = THREE.NearestFilter;
+sunRT.depthTexture.format = THREE.DepthFormat;
+
+const SUN_MATRIX = new THREE.Matrix4();
+function updateSunMatrix() {
+  sunCam.updateMatrixWorld(true);
+  SUN_MATRIX.multiplyMatrices(sunCam.projectionMatrix, sunCam.matrixWorldInverse);
+}
+
+/**
+ * 渲染一次太阳方向深度图。
+ * 玻璃 / 窗帘 / 天空板 / 尘埃在这一帧被隐藏 —— 阳光应当穿过它们进入室内，
+ * 否则光柱会被窗户"切断"。
+ * 同一帧也会生成 three 的 shadow map，之后即可冻结（autoUpdate = false）。
+ */
+function renderSunDepth() {
+  const hidden = [];
+  const hide = (o) => { if (o && o.visible) { hidden.push(o); o.visible = false; } };
+  REFS.glass.forEach(hide);
+  REFS.curtains.forEach(hide);
+  hide(REFS.sky);
+  hide(DUST.points);
+
+  const prevRT = renderer.getRenderTarget();
+  const prevClear = new THREE.Color();
+  renderer.getClearColor(prevClear);
+  const prevAlpha = renderer.getClearAlpha();
+
+  renderer.setRenderTarget(sunRT);
+  renderer.setClearColor(0x000000, 1);
+  renderer.clear(true, true, true);
+  renderer.render(scene, sunCam);
+
+  renderer.setRenderTarget(prevRT);
+  renderer.setClearColor(prevClear, prevAlpha);
+  hidden.forEach((o) => { o.visible = true; });
+
+  updateSunMatrix();
+}
+
+/* =====================================================================
+   15.  体积光 —— 屏幕空间 raymarch + 太阳深度图遮挡
+   - 按场景深度重建世界坐标，从相机出发向像素方向步进
+   - 每一步用 SUN_MATRIX 投影到太阳空间，与太阳深度图比较得到可见性
+   - 半分辨率计算 + 全分辨率相加，成本可控
+   - Henyey-Greenstein 相位函数制造"迎着光看更亮"的前向散射
+   ===================================================================== */
+
+class VolumetricLightPass extends Pass {
+  constructor(camera, dw, dh) {
+    super();
+    this.camera = camera;
+    this.needsSwap = true;
+
+    // 全分辨率：光柱的窗格条纹在半分辨率下会被抹成一片雾
+    const hw = Math.max(2, Math.floor(dw));
+    const hh = Math.max(2, Math.floor(dh));
+
+    this.rtVol = new THREE.WebGLRenderTarget(hw, hh, {
+      type: THREE.HalfFloatType,
+      format: THREE.RGBAFormat,
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      depthBuffer: false,
+      stencilBuffer: false,
+      generateMipmaps: false,
+    });
+
+    this.marchMat = new THREE.ShaderMaterial({
+      uniforms: {
+        tDepth:      { value: null },
+        tSunDepth:   { value: null },
+        uInvProj:    { value: new THREE.Matrix4() },
+        uCamWorld:   { value: new THREE.Matrix4() },
+        uSunMatrix:  { value: new THREE.Matrix4() },
+        uCamPos:     { value: new THREE.Vector3() },
+        uSunDir:     { value: SUN_DIR.clone() },
+        uSunColor:   { value: new THREE.Color(0xffdba8) },
+        uDensity:    { value: 0.95 },
+        uStrength:   { value: 1.75 },
+        uMaxDist:    { value: 9.0 },
+        uTime:       { value: 0 },
+        uResolution: { value: new THREE.Vector2(hw, hh) },
+        uEnabled:    { value: 1.0 },
+        uWinZ:       { value: new THREE.Vector2(-2.45, 1.25) },  // = WIN.z0/z1（见 buildSceneContents）
+        uSunTexel:   { value: new THREE.Vector2(1 / SUN_MAP_SIZE, 1 / SUN_MAP_SIZE) },
+        uShadowSoft: { value: 2.4 },      // PCF 半径（texel）：2.4 × 3.3mm ≈ 8mm 半影
+        uWinY:       { value: new THREE.Vector2(0.14, 2.74) },   // = WIN.y0/y1
+        uWinX:       { value: 4.0 },                             // = INNER.x1
+      },
+      vertexShader: /* glsl */`
+        varying vec2 vUv;
+        void main() {
+          vUv = uv;
+          gl_Position = vec4(position.xy, 0.0, 1.0);
+        }
+      `,
+      fragmentShader: /* glsl */`
+        precision highp float;
+
+        uniform sampler2D tDepth;
+        uniform sampler2D tSunDepth;
+        uniform mat4 uInvProj;
+        uniform mat4 uCamWorld;
+        uniform mat4 uSunMatrix;
+        uniform vec3 uCamPos;
+        uniform vec3 uSunDir;
+        uniform vec3 uSunColor;
+        uniform float uDensity;
+        uniform float uStrength;
+        uniform float uMaxDist;
+        uniform float uTime;
+        uniform vec2 uResolution;
+        uniform float uEnabled;
+        uniform vec2 uWinZ;
+        uniform vec2 uWinY;
+        uniform float uWinX;
+        uniform vec2 uSunTexel;
+        uniform float uShadowSoft;
+
+        varying vec2 vUv;
+
+        #define STEPS 32
+
+        float hash21(vec2 p) {
+          p = fract(p * vec2(123.34, 456.21));
+          p += dot(p, p + 45.32);
+          return fract(p.x * p.y);
+        }
+
+        // 该点是否被太阳直射（1 = 可见）
+        // 5-tap PCF：太阳不是一个点，它有 0.53° 角直径。投影到 4m 外的窗框上
+        // 就是 ~3.7cm 的半影，所以阴影边缘必须是渐变的，否则光柱边缘像刀切。
+        // 单向 1.2 texel ≈ 8mm（正交 13.6m / 2048），五次采样已经够产生软边。
+        float sunFactor(vec3 wp) {
+          vec4 sp = uSunMatrix * vec4(wp, 1.0);
+          vec3 c = sp.xyz / sp.w * 0.5 + 0.5;
+          if (c.x < 0.001 || c.x > 0.999 ||
+              c.y < 0.001 || c.y > 0.999 || c.z > 0.9995) {
+            return 1.0;   // 落在太阳视锥外：按全亮处理，避免边界处出现硬切
+          }
+          vec2 o = uSunTexel * uShadowSoft;
+          float s = 0.0;
+          s += step(c.z - 0.0025, texture2D(tSunDepth, c.xy).r);
+          s += step(c.z - 0.0025, texture2D(tSunDepth, c.xy + vec2( o.x, 0.0)).r);
+          s += step(c.z - 0.0025, texture2D(tSunDepth, c.xy + vec2(-o.x, 0.0)).r);
+          s += step(c.z - 0.0025, texture2D(tSunDepth, c.xy + vec2(0.0,  o.y)).r);
+          s += step(c.z - 0.0025, texture2D(tSunDepth, c.xy + vec2(0.0, -o.y)).r);
+          return s * 0.2;
+        }
+
+        /* 窗格解析遮罩。
+           窗框 / 竖梃只有 38–55mm，在 32 步跨 9m 的 raymarch 里
+           整个尖峰都会被跳过，光柱于是糊成一团。
+           这里直接把采样点沿 -sunDir 反推到窗户平面求交，
+           用解析几何切出 3×2 的六块玻璃，光柱才有窗格结构。
+
+           所有边界改为 smoothstep：硬 step 的光斑边缘像贴纸，
+           真实阳光穿过 3.7m 宽的窗框，边缘的半影有 cm 级宽度。 */
+        float winMask(vec3 p) {
+          float t = (uWinX - p.x) / (-uSunDir.x);
+          if (t < 0.0) return 0.0;
+          vec3 w = p - uSunDir * t;
+
+          // 玻璃区（扣掉 55mm 外框），四周各软化 1.2cm
+          float sx = 0.012;
+          float inZ = smoothstep(uWinZ.x + 0.060 - sx, uWinZ.x + 0.060 + sx, w.z) *
+                      (1.0 - smoothstep(uWinZ.y - 0.060 - sx, uWinZ.y - 0.060 + sx, w.z));
+          float inY = smoothstep(uWinY.x + 0.060 - sx, uWinY.x + 0.060 + sx, w.y) *
+                      (1.0 - smoothstep(uWinY.y - 0.060 - sx, uWinY.y - 0.060 + sx, w.y));
+
+          // 两条竖梃：中心 z=-1.198 / -0.0017，半宽 0.019
+          float mZ = smoothstep(0.019 - 0.006, 0.019 + 0.006, abs(w.z + 1.1980)) *
+                     smoothstep(0.019 - 0.006, 0.019 + 0.006, abs(w.z + 0.0017));
+          // 一条横梃：y=1.920，半高 0.017，沿 y 的过渡更宽（5×9 采样里的"宽 9"）
+          float mY = smoothstep(0.017 - 0.009, 0.017 + 0.009, abs(w.y - 1.9200));
+
+          return inZ * inY * mZ * mY;
+        }
+
+        void main() {
+          if (uEnabled < 0.5) { gl_FragColor = vec4(0.0); return; }
+
+          // 1) 深度重建世界坐标
+          float depth = texture2D(tDepth, vUv).x;
+          vec4 ndc = vec4(vUv * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);
+          vec4 vp = uInvProj * ndc;
+          vp /= vp.w;
+          vec3 world = (uCamWorld * vec4(vp.xyz, 1.0)).xyz;
+
+          vec3 ray = world - uCamPos;
+          float rayLen = length(ray);
+          if (rayLen < 0.02) { gl_FragColor = vec4(0.0); return; }
+          vec3 dir = ray / rayLen;
+
+          float marchLen = min(rayLen, uMaxDist);
+          if (marchLen < 0.05) { gl_FragColor = vec4(0.0); return; }
+
+          // 2) 抖动起点，把步进条纹变成细颗粒
+          float jitter = hash21(vUv * uResolution + fract(uTime * 0.37) * 97.0);
+          float stepLen = marchLen / float(STEPS);
+
+          float acc = 0.0;
+          for (int i = 0; i < STEPS; i++) {
+            float t = (float(i) + jitter) * stepLen;
+            acc += sunFactor(uCamPos + dir * t) * winMask(uCamPos + dir * t);
+          }
+          acc *= stepLen;
+
+          // 3) Henyey-Greenstein 相函数（g 越大越前向）
+          float cosT = dot(dir, -uSunDir);
+          float g = 0.52;
+          float g2 = g * g;
+          float phase = (1.0 - g2) /
+            (12.5664 * pow(max(1.0 + g2 - 2.0 * g * cosT, 1e-3), 1.5));
+
+          vec3 col = uSunColor * (acc * uDensity * uStrength * phase);
+          col = min(col, vec3(1.6));   // 防止窗外过曝成一片白
+          gl_FragColor = vec4(col, 1.0);
+        }
+      `,
+      depthTest: false,
+      depthWrite: false,
+    });
+
+    this.compMat = new THREE.ShaderMaterial({
+      uniforms: {
+        tDiffuse:  { value: null },
+        tVolume:   { value: null },
+        uVolTexel: { value: new THREE.Vector2(1 / hw, 1 / hh) },
+      },
+      vertexShader: /* glsl */`
+        varying vec2 vUv;
+        void main() {
+          vUv = uv;
+          gl_Position = vec4(position.xy, 0.0, 1.0);
+        }
+      `,
+      fragmentShader: /* glsl */`
+        uniform sampler2D tDiffuse;
+        uniform sampler2D tVolume;
+        uniform vec2 uVolTexel;
+        varying vec2 vUv;
+        void main() {
+          vec4 base = texture2D(tDiffuse, vUv);
+          // 4-tap 模糊：抹掉 raymarch 抖动在半分辨率下留下的颗粒
+          vec2 o = uVolTexel * 0.28;
+          vec3 vol = (
+            texture2D(tVolume, vUv + vec2( o.x,  o.y)).rgb +
+            texture2D(tVolume, vUv + vec2(-o.x,  o.y)).rgb +
+            texture2D(tVolume, vUv + vec2( o.x, -o.y)).rgb +
+            texture2D(tVolume, vUv + vec2(-o.x, -o.y)).rgb
+          ) * 0.25;
+          gl_FragColor = vec4(base.rgb + vol, base.a);
+        }
+      `,
+      depthTest: false,
+      depthWrite: false,
+    });
+
+    this.fsQuad = new FullScreenQuad(this.marchMat);
+  }
+
+  setSize(dw, dh) {
+    const hw = Math.max(2, Math.floor(dw));
+    const hh = Math.max(2, Math.floor(dh));
+    this.rtVol.setSize(hw, hh);
+    this.marchMat.uniforms.uResolution.value.set(hw, hh);
+    this.compMat.uniforms.uVolTexel.value.set(1 / hw, 1 / hh);
+  }
+
+  render(renderer, writeBuffer, readBuffer) {
+    if (!this.enabled) return;
+
+    const cam = this.camera;
+    const u = this.marchMat.uniforms;
+
+    u.tDepth.value     = this.sceneDepth;
+    u.tSunDepth.value  = this.sunDepth;
+    u.uInvProj.value.copy(cam.projectionMatrixInverse);
+    u.uCamWorld.value.copy(cam.matrixWorld);
+    u.uCamPos.value.setFromMatrixPosition(cam.matrixWorld);
+    u.uSunMatrix.value.copy(this.sunMatrix);
+
+    // 半分辨率 raymarch
+    renderer.setRenderTarget(this.rtVol);
+    renderer.clear();
+    this.fsQuad.material = this.marchMat;
+    this.fsQuad.render(renderer);
+
+    // 与场景颜色相加
+    this.compMat.uniforms.tDiffuse.value = readBuffer.texture;
+    this.compMat.uniforms.tVolume.value  = this.rtVol.texture;
+    renderer.setRenderTarget(this.renderToScreen ? null : writeBuffer);
+    this.fsQuad.material = this.compMat;
+    this.fsQuad.render(renderer);
+  }
+}
+
+/* =====================================================================
+   15.5  屏幕空间间接光（SSGI）
+
+   探针场是按 0.6~0.8m 的格子烘的，它能给出"大块的间接光梯度"，但给不了
+   局部反弹：沙发侧面被地板反上来那一点暖色、墙角处收到邻居的二次反射 ——
+   这些都在探针格距以下。SSGI 从深度重建世界位置，沿半球方向做屏幕空间
+   步进，命中处直接取场景颜色，补的正是这一段。
+
+   半分辨率 + 双边上采样：全分辨率在 1280×720 上要 100 万次射线，软渲染
+   下会翻倍。间接光本身是低频信息，半分辨率够用。
+   ===================================================================== */
+
+class SSGIPass extends Pass {
+  constructor(camera, dw, dh) {
+    super();
+    this.camera = camera;
+    this.needsSwap = true;
+    this.depthTexture = null;
+
+    const hw = Math.max(2, Math.floor(dw * 0.5));
+    const hh = Math.max(2, Math.floor(dh * 0.5));
+
+    this.rtGI = new THREE.WebGLRenderTarget(hw, hh, {
+      type: THREE.HalfFloatType,
+      format: THREE.RGBAFormat,
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      depthBuffer: false,
+      stencilBuffer: false,
+      generateMipmaps: false,
+    });
+
+    this.marchMat = new THREE.ShaderMaterial({
+      uniforms: {
+        tDepth:    { value: null },
+        tScene:    { value: null },
+        uInvProj:  { value: new THREE.Matrix4() },
+        uProjView: { value: new THREE.Matrix4() },
+        uCamWorld: { value: new THREE.Matrix4() },
+        uCamPos:   { value: new THREE.Vector3() },
+        uTexel:    { value: new THREE.Vector2(1 / hw, 1 / hh) },
+        uNear:     { value: camera.near },
+        uFar:      { value: camera.far },
+        uRadius:   { value: 0.85 },
+        uBias:     { value: 0.045 },
+        uAO:       { value: 0.35 },
+        uEnabled:  { value: 1.0 },
+      },
+      vertexShader: /* glsl */`
+        varying vec2 vUv;
+        void main() {
+          vUv = uv;
+          gl_Position = vec4(position.xy, 0.0, 1.0);
+        }
+      `,
+      fragmentShader: /* glsl */`
+        precision highp float;
+
+        uniform sampler2D tDepth;
+        uniform sampler2D tScene;
+        uniform mat4 uInvProj;
+        uniform mat4 uProjView;
+        uniform mat4 uCamWorld;
+        uniform vec3 uCamPos;
+        uniform vec2 uTexel;
+        uniform float uNear;
+        uniform float uFar;
+        uniform float uRadius;
+        uniform float uBias;
+        uniform float uAO;
+        uniform float uEnabled;
+
+        varying vec2 vUv;
+
+        // 深度缓冲是 [0,1] 的非线性深度，还原成视空间距离
+        float linearDepth(float d) {
+          float z = d * 2.0 - 1.0;
+          return (2.0 * uNear * uFar) / (uFar + uNear - z * (uFar - uNear));
+        }
+
+        // 反投影回世界坐标
+        vec3 worldPos(vec2 uv, float d) {
+          vec4 ndc = vec4(uv * 2.0 - 1.0, d * 2.0 - 1.0, 1.0);
+          vec4 vp = uInvProj * ndc;
+          vp.xyz /= vp.w;
+          return (uCamWorld * vec4(vp.xyz, 1.0)).xyz;
+        }
+
+        // 法线：相邻像素的世界位置叉乘。比 dFdx 稳，也不会在 WebGL1 语法下报警
+        vec3 normalAt(vec2 uv, float d) {
+          vec3 p  = worldPos(uv, d);
+          vec2 ox = vec2(uTexel.x, 0.0);
+          vec2 oy = vec2(0.0, uTexel.y);
+          float dx = texture2D(tDepth, uv + ox).r;
+          float dy = texture2D(tDepth, uv + oy).r;
+          if (dx >= 1.0) dx = d;
+          if (dy >= 1.0) dy = d;
+          vec3 px = worldPos(uv + ox, dx);
+          vec3 py = worldPos(uv + oy, dy);
+          vec3 n = normalize(cross(px - p, py - p));
+          if (dot(n, normalize(uCamPos - p)) < 0.0) n = -n;
+          return n;
+        }
+
+        // 黄金角半球采样：8 个方向，比均匀网格更不容易出条纹
+        vec3 hemiDir(float i, vec3 n) {
+          float phi  = i * 2.39996323;
+          float cosT = 1.0 - (i + 0.5) / 8.0;
+          float sinT = sqrt(max(0.0, 1.0 - cosT * cosT));
+          vec3 t = normalize(abs(n.y) < 0.98 ? cross(vec3(0.0, 1.0, 0.0), n)
+                                             : cross(vec3(1.0, 0.0, 0.0), n));
+          vec3 b = cross(n, t);
+          return normalize(t * (cos(phi) * sinT) + b * (sin(phi) * sinT) + n * cosT);
+        }
+
+        void main() {
+          if (uEnabled < 0.5) { gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0); return; }
+
+          float d = texture2D(tDepth, vUv).r;
+          if (d >= 1.0) { gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0); return; }
+
+          vec3 P = worldPos(vUv, d);
+          vec3 N = normalAt(vUv, d);
+          float viewZ = linearDepth(d);
+
+          vec3  acc  = vec3(0.0);
+          float occ  = 0.0;
+          float hits = 0.0;
+          float wsum = 0.0;
+
+          const int DIRS  = 8;
+          const int STEPS = 6;
+
+          for (int i = 0; i < DIRS; i++) {
+            vec3 dir = hemiDir(float(i), N);
+            float stepLen = uRadius / float(STEPS);
+            for (int s = 1; s <= STEPS; s++) {
+              vec3 sp = P + dir * (float(s) * stepLen);
+              vec4 clip = uProjView * vec4(sp, 1.0);
+              if (clip.w <= 0.02) break;
+              vec2 suv = clip.xy / clip.w * 0.5 + 0.5;
+              if (suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0) break;
+
+              float sd = texture2D(tDepth, suv).r;
+              if (sd >= 1.0) continue;
+
+              float sceneZ = linearDepth(sd);
+              // clip.w 就是该采样点到相机平面的视空间距离
+              float diff = clip.w - sceneZ;
+              if (diff > uBias && diff < 2.5) {
+                // 近处命中遮挡更强，远处几乎不遮 —— 直接数命中数会让 AO
+                // 在开阔地面上也掉一大块，形成阶梯状的暗斑
+                float t = float(s) * stepLen;
+                float w = 1.0 - t / uRadius;
+                occ += w;
+                // 颜色渗色只取"贴脸"的反弹（<0.30m）。远处的命中虽然是可见的，
+                // 但它属于别的物体被直射光照亮，采回来就是漏光 —— 掠射角的
+                // 墙面上会浮起一层越过整个房间的光晕。
+                if (t < 0.30) { acc += texture2D(tScene, suv).rgb * w; wsum += w; }
+                hits += 1.0;
+                break;
+              }
+            }
+          }
+
+          // 遮挡率：近处命中权重更高
+          float cover = occ / float(DIRS);
+          // 只保证局部对比，不要把整个房间压暗
+          float ao = 1.0 - cover * uAO;
+
+          vec3 gi = wsum > 0.0001 ? (acc / wsum) : vec3(0.0);
+          // 反弹光按遮挡强度调制：射线越容易被打断，说明附近有东西在反光。
+          // 直接加平均颜色会让平坦的墙面也浮起亮斑。
+          gl_FragColor = vec4(gi * cover, clamp(ao, 0.0, 1.0));
+        }
+      `,
+    });
+
+    this.compMat = new THREE.ShaderMaterial({
+      uniforms: {
+        tDiffuse: { value: null },
+        tGI:      { value: null },
+        uTexel:   { value: new THREE.Vector2(1 / dw, 1 / dh) },
+        uBleed:   { value: 0.012 },
+        uEnabled: { value: 1.0 },
+      },
+      vertexShader: /* glsl */`
+        varying vec2 vUv;
+        void main() {
+          vUv = uv;
+          gl_Position = vec4(position.xy, 0.0, 1.0);
+        }
+      `,
+      fragmentShader: /* glsl */`
+        precision highp float;
+        uniform sampler2D tDiffuse;
+        uniform sampler2D tGI;
+        uniform vec2 uTexel;
+        uniform float uBleed;
+        uniform float uEnabled;
+        varying vec2 vUv;
+
+        void main() {
+          vec3 scene = texture2D(tDiffuse, vUv).rgb;
+          if (uEnabled < 0.5) { gl_FragColor = vec4(scene, 1.0); return; }
+
+          // 半分辨率 → 全分辨率：3×3 双线性采样。8 方向离散射线本来就会在
+          // 平面上留下低频斑块，这里必须糊掉；否则暗部会浮起一块块"云"
+          vec2 tx = uTexel;
+          vec4 g = texture2D(tGI, vUv) * 0.36;
+          g += texture2D(tGI, vUv + vec2(tx.x * 1.4, 0.0)) * 0.10;
+          g += texture2D(tGI, vUv - vec2(tx.x * 1.4, 0.0)) * 0.10;
+          g += texture2D(tGI, vUv + vec2(0.0, tx.y * 1.4)) * 0.10;
+          g += texture2D(tGI, vUv - vec2(0.0, tx.y * 1.4)) * 0.10;
+          g += texture2D(tGI, vUv + vec2(tx.x, tx.y) * 1.1) * 0.06;
+          g += texture2D(tGI, vUv - vec2(tx.x, tx.y) * 1.1) * 0.06;
+          g += texture2D(tGI, vUv + vec2(tx.x, -tx.y) * 1.1) * 0.06;
+          g += texture2D(tGI, vUv - vec2(tx.x, -tx.y) * 1.1) * 0.06;
+
+          // AO 压暗 + 极轻的颜色渗色
+          vec3 col = scene * g.a + g.rgb * uBleed;
+          gl_FragColor = vec4(col, 1.0);
+        }
+      `,
+    });
+
+    this.fsQuad = new FullScreenQuad(this.marchMat);
+  }
+
+  setSize(w, h) {
+    const hw = Math.max(2, Math.floor(w * 0.5));
+    const hh = Math.max(2, Math.floor(h * 0.5));
+    this.rtGI.setSize(hw, hh);
+    this.marchMat.uniforms.uTexel.value.set(1 / hw, 1 / hh);
+    this.compMat.uniforms.uTexel.value.set(1 / w, 1 / h);
+  }
+
+  render(renderer, writeBuffer, readBuffer) {
+    const cam = this.camera;
+    const u = this.marchMat.uniforms;
+    u.tDepth.value = this.depthTexture;
+    u.tScene.value = readBuffer.texture;
+    u.uInvProj.value.copy(cam.projectionMatrixInverse);
+    u.uProjView.value.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse);
+    u.uCamWorld.value.copy(cam.matrixWorld);
+    u.uCamPos.value.copy(cam.position);
+    u.uNear.value = cam.near;
+    u.uFar.value = cam.far;
+
+    renderer.setRenderTarget(this.rtGI);
+    renderer.clear();
+    this.fsQuad.material = this.marchMat;
+    this.fsQuad.render(renderer);
+
+    this.compMat.uniforms.tDiffuse.value = readBuffer.texture;
+    this.compMat.uniforms.tGI.value = this.rtGI.texture;
+    renderer.setRenderTarget(this.renderToScreen ? null : writeBuffer);
+    this.fsQuad.material = this.compMat;
+    this.fsQuad.render(renderer);
+  }
+}
+
+/* =====================================================================
+   16.  后处理链
+   RenderPass → SSGI → Volumetric → UnrealBloom → OutputPass → FilmPass
+   OutputPass 先把线性 HDR 转成 sRGB，再叠暗角与颗粒：
+   颗粒必须在显示空间里叠加，否则会被 tone mapping 压掉。
+   ===================================================================== */
+
+const FilmShader = {
+  uniforms: {
+    tDiffuse:    { value: null },
+    uTime:       { value: 0 },
+    uResolution: { value: new THREE.Vector2(1, 1) },
+    uVignette:   { value: 0.52 },
+    uGrain:      { value: 0.042 },
+    uAberration: { value: 0.005 },
+  },
+  vertexShader: /* glsl */`
+    varying vec2 vUv;
+    void main() {
+      vUv = uv;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: /* glsl */`
+    uniform sampler2D tDiffuse;
+    uniform float uTime;
+    uniform vec2  uResolution;
+    uniform float uVignette;
+    uniform float uGrain;
+    uniform float uAberration;
+
+    varying vec2 vUv;
+
+    float hash(vec2 p) {
+      p = fract(p * vec2(443.897, 441.423));
+      p += dot(p, p.yx + 19.19);
+      return fract((p.x + p.y) * p.x);
+    }
+
+    void main() {
+      vec2 uv = vUv;
+      vec2 d  = uv - 0.5;
+
+      // —— 轻微桶形畸变：真实镜头（尤其广角）边缘有 ~0.7% 的位移。
+      //    这一点点不完美是"照片"与"渲染图"的分界之一。系数必须小，
+      //    超过 0.05 就会让直墙微微鼓起、立刻变味。
+      uv = 0.5 + d * (1.0 - 0.030 * dot(d, d));
+      d  = uv - 0.5;
+
+      // —— 极轻微横向色散：只在画面边缘可见 ——
+      vec2 off = d * dot(d, d) * uAberration;
+      vec3 col;
+      col.r = texture2D(tDiffuse, uv + off).r;
+      col.g = texture2D(tDiffuse, uv).g;
+      col.b = texture2D(tDiffuse, uv - off).b;
+
+      // —— 暗角 ——
+      float vig = 1.0 - uVignette * smoothstep(0.16, 0.86, length(d));
+      col *= vig;
+
+      // —— 分离色调：阴影压向冷青，高光推向暖金（轻微，避免变成纯滤镜） ——
+      float l0 = dot(col, vec3(0.2126, 0.7152, 0.0722));
+      vec3 shadowTint = vec3(0.82, 0.93, 1.14);
+      vec3 highTint   = vec3(1.08, 1.00, 0.90);
+      col *= mix(shadowTint, highTint, smoothstep(0.04, 0.72, l0));
+
+      // —— 轻微 S 曲线：拉开中间调对比，但不破坏 ACES 的柔和滚降 ——
+      col = mix(col, col * col * (3.0 - 2.0 * col), 0.36);
+
+      // —— 胶片颗粒：暗部更明显，逐帧变化 ——
+      float l  = dot(col, vec3(0.2126, 0.7152, 0.0722));
+      float n1 = hash(uv * uResolution + fract(uTime) * 1731.0) - 0.5;
+      float n2 = hash(uv * uResolution * 0.37 + fract(uTime * 0.71) * 731.0) - 0.5;
+      col += (n1 * 0.70 + n2 * 0.30) * uGrain * (0.35 + 1.00 * (1.0 - l));
+
+      gl_FragColor = vec4(col, 1.0);
+    }
+  `,
+};
+
+/* =====================================================================
+   16.5  辐照度探针场（Irradiance Probe Field）
+
+   这是"多次反弹"的真实来源。三盏定向补光只能把能量沿一个方向推一次；
+   探针把整个房间的间接光预先算进一张三维网格，运行时按世界坐标三线性
+   插值——地板把光弹到墙上、墙再把光弹回天花板，这些真实存在但实时
+   光照算不出来的能量，全在这里。
+
+   实现要点：
+   · 场景完全静态 → 可以先在 CPU 上做光线投射，不需要 GPU 烘焙。
+     规则几何（盒子）求交很快，250 个探针 × 256 条射线约 1~2 秒。
+   · WebGL2 + GLSL1 的着色器里拿不到 sampler3D（需要 GLSL3，会破坏
+     MeshStandardMaterial 的全部 chunk），所以把 nx×ny×nz 的场摊平成
+     一张 2D 图集：横排 nx 个 x、纵向把 nz 个 z 层堆在每个 y 行里。
+     采样时手动做 8 点三线性——探针本来就是低频的，值这个代价。
+   · 只烘焙"一次反弹"：探针 → 命中表面 → 该表面收到的直射光（含阴影
+     判定）→ 乘反照率。直射光本身仍然由实时渲染负责，不会重复计。
+   ===================================================================== */
+
+/* URL 调试开关：?noshadow / ?novol / ?nobokeh / ?nogi / ?nossgi —— 只用于排查 */
+const QS = new URLSearchParams(location.search);
+const DBG = {
+  noShadow: QS.has('noshadow'),
+  noVol: QS.has('novol'),
+  noBokeh: QS.has('nobokeh'),
+  noGI: QS.has('nogi'),
+  noSSGI: QS.has('nossgi'),
+};
+
+const PROBE = {
+  // 网格越密，靠墙的采样的梯度越准；13×9×10 = 1170 个探针，三轮回合约 3–5s
+  nx: 17, ny: 11, nz: 13,
+  min: new THREE.Vector3(-3.80, 0.15, -2.80),
+  max: new THREE.Vector3( 3.80, 2.88,  2.80),
+  texture: null,
+  strength: 0.85,   // 直射光方向修正后，间接光里包含了大量阳光反射；1.3 会二次提亮
+  bakeMs: 0,
+};
+
+const srgbToLinear = (c) =>
+  c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+
+/* ---- 从贴图估一个平均反照率（材质 color 常常是纯白，真色在 map 里） ---- */
+const _avgTexCache = new Map();
+function textureAverageColor(tex) {
+  if (!tex) return null;
+  if (_avgTexCache.has(tex)) return _avgTexCache.get(tex);
+  let out = null;
+  try {
+    const img = tex.image;
+    if (img && img.width && img.height) {
+      const cv = document.createElement('canvas');
+      cv.width = 8; cv.height = 8;
+      const g = cv.getContext('2d', { willReadFrequently: true });
+      g.drawImage(img, 0, 0, 8, 8);
+      const d = g.getImageData(0, 0, 8, 8).data;   // 64 像素 × 4 通道 = 256 字节
+      let r = 0, gg = 0, b = 0;
+      for (let i = 0; i < d.length; i += 4) {
+        r += d[i]; gg += d[i + 1]; b += d[i + 2];
+      }
+      const npx = d.length / 4;
+      out = {
+        r: srgbToLinear(r / npx / 255),
+        g: srgbToLinear(gg / npx / 255),
+        b: srgbToLinear(b / npx / 255),
+      };
+    }
+  } catch (e) { out = null; }
+  _avgTexCache.set(tex, out);
+  return out;
+}
+
+function materialAlbedo(mat) {
+  const c = mat.color;
+  let r = c ? c.r : 0.72, g = c ? c.g : 0.72, b = c ? c.b : 0.72;
+  const avg = textureAverageColor(mat.map);
+  if (avg) { r *= avg.r; g *= avg.g; b *= avg.b; }
+  else { r *= 0.78; g *= 0.78; b *= 0.78; }   // 无贴图时按 0.78 的常见漫反射率估
+  return [Math.min(1, r), Math.min(1, g), Math.min(1, b)];
+}
+
+/* ---- 收集参与遮挡 / 反弹的盒子 ---- */
+function collectOccluders() {
+  const list = [];
+  ROOT.traverse((o) => {
+    if (!o.isMesh || !o.geometry) return;
+    const m = o.material;
+    if (!m) return;
+    // 玻璃：光要穿过去，既不能挡也不能算反弹面
+    if ((m.transparent && m.opacity < 0.6) || (m.transmission && m.transmission > 0.05)) return;
+    if (!o.geometry.boundingBox) o.geometry.computeBoundingBox();
+    if (!o.geometry.boundingBox) return;
+    const bb = o.geometry.boundingBox.clone().applyMatrix4(o.matrixWorld);
+    const sx = bb.max.x - bb.min.x;
+    const sy = bb.max.y - bb.min.y;
+    const sz = bb.max.z - bb.min.z;
+    if (sx * sy * sz < 0.0022) return;          // 书脊、杯子这类小件：对低频场无影响
+    if (sx > 12 || sz > 12) return;             // 地台
+    const a = materialAlbedo(m);
+    if (!Number.isFinite(a[0]) || !Number.isFinite(a[1]) || !Number.isFinite(a[2])) {
+      console.log('[probe] bad albedo:', o.name || '(unnamed)', o.geometry.type,
+        JSON.stringify(o.geometry.parameters || {}),
+        'mat=' + m.type,
+        'color=' + (m.color ? [m.color.r, m.color.g, m.color.b].join('/') : 'none'),
+        'map=' + (m.map ? (m.map.image ? (m.map.image.width + 'x' + m.map.image.height + ':' + (m.map.image.constructor ? m.map.image.constructor.name : '?')) : 'noimg') : 'nomap'));
+      a[0] = a[1] = a[2] = 0.5;
+    }
+    list.push({
+      x0: bb.min.x, y0: bb.min.y, z0: bb.min.z,
+      x1: bb.max.x, y1: bb.max.y, z1: bb.max.z,
+      r: a[0], g: a[1], b: a[2],
+    });
+  });
+  return list;
+}
+
+/* ---- 射线 / AABB。用模块级变量返回命中信息，避免每帧分配对象 ---- */
+let _hitT = 0, _hitAxis = -1, _hitSign = 1, _hitIndex = -1;
+
+function traceBoxes(ox, oy, oz, dx, dy, dz, boxes) {
+  let best = Infinity, bAxis = -1, bSign = 1, bIdx = -1;
+  const n = boxes.length;
+  for (let k = 0; k < n; k++) {
+    const b = boxes[k];
+    let tmin = 1e-4, tmax = Infinity, axis = -1, sign = 1;
+
+    let inv = dx !== 0 ? 1 / dx : 1e12;
+    let t0 = (b.x0 - ox) * inv, t1 = (b.x1 - ox) * inv;
+    if (t0 > t1) { const tt = t0; t0 = t1; t1 = tt; }
+    if (t0 > tmin) { tmin = t0; axis = 0; sign = dx > 0 ? -1 : 1; }
+    if (t1 < tmax) tmax = t1;
+    if (tmin > tmax) continue;
+
+    inv = dy !== 0 ? 1 / dy : 1e12;
+    t0 = (b.y0 - oy) * inv; t1 = (b.y1 - oy) * inv;
+    if (t0 > t1) { const tt = t0; t0 = t1; t1 = tt; }
+    if (t0 > tmin) { tmin = t0; axis = 1; sign = dy > 0 ? -1 : 1; }
+    if (t1 < tmax) tmax = t1;
+    if (tmin > tmax) continue;
+
+    inv = dz !== 0 ? 1 / dz : 1e12;
+    t0 = (b.z0 - oz) * inv; t1 = (b.z1 - oz) * inv;
+    if (t0 > t1) { const tt = t0; t0 = t1; t1 = tt; }
+    if (t0 > tmin) { tmin = t0; axis = 2; sign = dz > 0 ? -1 : 1; }
+    if (t1 < tmax) tmax = t1;
+    if (tmin > tmax) continue;
+    if (axis < 0) continue;     // 起点落在盒内 —— 当作可穿过，避免探针陷进家具里全黑
+
+    if (tmin < best) { best = tmin; bAxis = axis; bSign = sign; bIdx = k; }
+  }
+  _hitT = best; _hitAxis = bAxis; _hitSign = bSign; _hitIndex = bIdx;
+  return best < Infinity;
+}
+
+/** 朝某方向是否被挡住（只关心"有没有"，不关心最近距离） */
+function blocked(ox, oy, oz, dx, dy, dz, boxes, maxT) {
+  const n = boxes.length;
+  for (let k = 0; k < n; k++) {
+    const b = boxes[k];
+    let tmin = 1e-3, tmax = maxT, hit = true;
+
+    let inv = dx !== 0 ? 1 / dx : 1e12;
+    let t0 = (b.x0 - ox) * inv, t1 = (b.x1 - ox) * inv;
+    if (t0 > t1) { const tt = t0; t0 = t1; t1 = tt; }
+    if (t0 > tmin) tmin = t0;
+    if (t1 < tmax) tmax = t1;
+    if (tmin > tmax) continue;
+
+    inv = dy !== 0 ? 1 / dy : 1e12;
+    t0 = (b.y0 - oy) * inv; t1 = (b.y1 - oy) * inv;
+    if (t0 > t1) { const tt = t0; t0 = t1; t1 = tt; }
+    if (t0 > tmin) tmin = t0;
+    if (t1 < tmax) tmax = t1;
+    if (tmin > tmax) continue;
+
+    inv = dz !== 0 ? 1 / dz : 1e12;
+    t0 = (b.z0 - oz) * inv; t1 = (b.z1 - oz) * inv;
+    if (t0 > t1) { const tt = t0; t0 = t1; t1 = tt; }
+    if (t0 > tmin) tmin = t0;
+    if (t1 < tmax) tmax = t1;
+    if (tmin > tmax) continue;
+
+    return true;
+  }
+  return false;
+}
+
+/* ---- 房间反射探针 ----
+   静态场景只需要拍一次：从房间中部看向四周，得到一张"真实的房间立方体贴图"。
+   地板、桌面、金属、玻璃用它做 envMap 之后，反射的内容会随视角变化，
+   而不是反射一张假的渐变环境图 —— 这是最接近光追观感的一步。 */
+function buildReflectionProbe() {
+  const rt = new THREE.WebGLCubeRenderTarget(256, {
+    type: THREE.HalfFloatType,
+    generateMipmaps: true,
+    minFilter: THREE.LinearMipmapLinearFilter,
+    magFilter: THREE.LinearFilter,
+  });
+  const cam = new THREE.CubeCamera(0.06, 40, rt);
+  cam.position.set(0.40, 1.32, -0.50);
+  scene.add(cam);
+  cam.update(renderer, scene);
+  scene.remove(cam);
+
+  // 直接采样原始 cubemap 在 roughness > 0 时会糊成一片，必须过一遍 PMREM
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  pmrem.compileCubemapShader();
+  const envRT = pmrem.fromCubemap(rt.texture);
+  pmrem.dispose();
+  rt.dispose();
+  return envRT.texture;
+}
+
+/* ---- 烘焙 ---- */
+function bakeProbeField() {
+  const t0 = performance.now();
+  const { nx, ny, nz, min, max } = PROBE;
+  const boxes = collectOccluders();
+
+  // 均匀球面方向（黄金角螺旋），256 条足够：探针要的是低频积分
+  const NDIR = 256;
+  const dirs = new Float32Array(NDIR * 3);
+  const ga = Math.PI * (3 - Math.sqrt(5));
+  for (let i = 0; i < NDIR; i++) {
+    const y = 1 - (i + 0.5) * 2 / NDIR;
+    const rr = Math.sqrt(Math.max(0, 1 - y * y));
+    const th = ga * i;
+    dirs[i * 3] = Math.cos(th) * rr;
+    dirs[i * 3 + 1] = y;
+    dirs[i * 3 + 2] = Math.sin(th) * rr;
+  }
+
+  // 光源参数（来自 buildLights 建好的对象，保证与实时渲染同源）
+  const sun = LIGHTS.sun;
+  const sunC = sun.color, sunI = sun.intensity;
+  const sdx = SUN_DIR.x, sdy = SUN_DIR.y, sdz = SUN_DIR.z;
+
+  /* 太阳圆盘采样（软阴影）。
+     太阳不是点光源：角直径 0.53°，在 4m 处张开约 3.7cm。用 ±0.2° 半径
+     取 4 条抖动射线求平均可见度，探针烘出来的阴影边缘才有半影。
+     否则受光墙与背光墙之间会是一条笔直的硬边——那正是"CG 感"的来源之一。
+     代价是烘焙射线 ×4（约 2s → 8s），只跑一次，可以接受。 */
+  const _sv = new THREE.Vector3(sdx, sdy, sdz).normalize();
+  const _su = new THREE.Vector3().crossVectors(
+    _sv, Math.abs(_sv.y) < 0.9 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(1, 0, 0)
+  ).normalize();
+  const _sw = new THREE.Vector3().crossVectors(_sv, _su).normalize();
+  const SUN_R = 0.0035;   // ≈0.2°，四次平均后边缘宽约 2 个探针间距
+  const SUN_JIT = [
+    [_su.x * SUN_R, _su.y * SUN_R, _su.z * SUN_R],
+    [-_su.x * SUN_R, -_su.y * SUN_R, -_su.z * SUN_R],
+    [_sw.x * SUN_R, _sw.y * SUN_R, _sw.z * SUN_R],
+    [-_sw.x * SUN_R, -_sw.y * SUN_R, -_sw.z * SUN_R],
+  ];
+
+  const pts = [];
+  for (const key of ['lamp', 'tableLamp']) {
+    const L = LIGHTS[key];
+    if (!L) continue;
+    pts.push({
+      x: L.position.x, y: L.position.y, z: L.position.z,
+      r: L.color.r * L.intensity, g: L.color.g * L.intensity, b: L.color.b * L.intensity,
+      dist: L.distance || 10,
+    });
+  }
+
+  const count = nx * ny * nz;
+  const sx = (max.x - min.x) / Math.max(1, nx - 1);
+  const sy = (max.y - min.y) / Math.max(1, ny - 1);
+  const sz = (max.z - min.z) / Math.max(1, nz - 1);
+  const INV_PI = 1 / Math.PI;
+  // 4π/N：E = ∫L cos dω 的蒙特卡洛估计。累加里已经乘过 1/π（Lambert BRDF），
+  // 这里必须补回 π，否则整个探针场的能量小 3.14 倍，背光墙面会永远是死灰
+  const norm = 4 * Math.PI / NDIR;
+
+  /* 上一轮结果的 CPU 三线性采样 —— 多次反弹就是靠它逐轮传播的 */
+  function sampleField(field, px, py, pz) {
+    let fx = (px - min.x) / (max.x - min.x);
+    let fy = (py - min.y) / (max.y - min.y);
+    let fz = (pz - min.z) / (max.z - min.z);
+    fx = Math.min(1, Math.max(0, fx)) * (nx - 1);
+    fy = Math.min(1, Math.max(0, fy)) * (ny - 1);
+    fz = Math.min(1, Math.max(0, fz)) * (nz - 1);
+    const x0 = Math.floor(fx), y0 = Math.floor(fy), z0 = Math.floor(fz);
+    const x1 = Math.min(x0 + 1, nx - 1);
+    const y1 = Math.min(y0 + 1, ny - 1);
+    const z1 = Math.min(z0 + 1, nz - 1);
+    const tx = fx - x0, ty = fy - y0, tz = fz - z0;
+    const at = (ix, iy, iz) => ((iy * nz + iz) * nx + ix) * 4;
+    const o000 = at(x0, y0, z0), o100 = at(x1, y0, z0);
+    const o010 = at(x0, y1, z0), o110 = at(x1, y1, z0);
+    const o001 = at(x0, y0, z1), o101 = at(x1, y0, z1);
+    const o011 = at(x0, y1, z1), o111 = at(x1, y1, z1);
+    const out = [0, 0, 0];
+    for (let k = 0; k < 3; k++) {
+      const a00 = field[o000 + k] * (1 - tx) + field[o100 + k] * tx;
+      const a10 = field[o010 + k] * (1 - tx) + field[o110 + k] * tx;
+      const a01 = field[o001 + k] * (1 - tx) + field[o101 + k] * tx;
+      const a11 = field[o011 + k] * (1 - tx) + field[o111 + k] * tx;
+      const b0 = a00 * (1 - ty) + a10 * ty;
+      const b1 = a01 * (1 - ty) + a11 * ty;
+      out[k] = b0 * (1 - tz) + b1 * tz;
+    }
+    return out;
+  }
+
+  /* 只做一次弹射时背光墙面只剩环境贴图的死灰；多迭代两轮才有"光在房间里弹"的感觉 */
+  const PASSES = 3;
+  let prev = null;
+  let data = null;
+
+  for (let pass = 0; pass < PASSES; pass++) {
+    data = new Float32Array(count * 4);
+    let idx = 0;
+    for (let iy = 0; iy < ny; iy++) {
+    for (let iz = 0; iz < nz; iz++) {
+      for (let ix = 0; ix < nx; ix++) {
+        const px = min.x + ix * sx;
+        const py = min.y + iy * sy;
+        const pz = min.z + iz * sz;
+
+        let ar = 0, ag = 0, ab = 0;
+
+        for (let s = 0; s < NDIR; s++) {
+          const dx = dirs[s * 3], dy = dirs[s * 3 + 1], dz = dirs[s * 3 + 2];
+          if (!traceBoxes(px, py, pz, dx, dy, dz, boxes)) continue;
+
+          const t = _hitT;
+          const hitBox = boxes[_hitIndex];
+          const hx = px + dx * t;
+          const hy = py + dy * t;
+          const hz = pz + dz * t;
+
+          // 命中面的法线（axis 决定方向，sign 说明朝向射线来向）
+          let nX = 0, nY = 0, nZ = 0;
+          if (_hitAxis === 0) nX = _hitSign;
+          else if (_hitAxis === 1) nY = _hitSign;
+          else nZ = _hitSign;
+
+          // Lambert 的余弦项：出射朝向探针
+          const cosv = -(dx * nX + dy * nY + dz * nZ);
+          if (cosv <= 1e-4) continue;
+
+          // 该点收到的直射光
+          let er = 0, eg = 0, eb = 0;
+
+          // 直射阳光。注意 SUN_DIR 是"光传播方向"（TARGET - POS），
+          // 所以法线必须朝向太阳才是受光面（n·L < 0），射线也要沿 -SUN_DIR 射出去。
+          // 这两处早先写反了，导致受光面没有直射光注入、背光面反而有，
+          // 整个房间的明暗关系是错的（画面因此看起来"平"）。
+          const sunNdot = nX * sdx + nY * sdy + nZ * sdz;
+          if (sunNdot < 0) {
+            const tox = -sdx, toy = -sdy, toz = -sdz;
+            // 4 条太阳圆盘射线求平均可见度 = 软阴影
+            let vis = 0;
+            for (let sj = 0; sj < 4; sj++) {
+              const J = SUN_JIT[sj];
+              if (!blocked(hx + nX * 0.004, hy + nY * 0.004, hz + nZ * 0.004,
+                           tox + J[0], toy + J[1], toz + J[2], boxes, 26)) vis++;
+            }
+            if (vis > 0) {
+              const k = -sunNdot * sunI * (vis * 0.25);
+              er += sunC.r * k; eg += sunC.g * k; eb += sunC.b * k;
+            }
+          }
+
+          for (let p = 0; p < pts.length; p++) {
+            const P = pts[p];
+            let lx = P.x - hx, ly = P.y - hy, lz = P.z - hz;
+            const d2 = lx * lx + ly * ly + lz * lz;
+            if (d2 < 0.01) continue;
+            const d = Math.sqrt(d2);
+            if (d > P.dist) continue;
+            lx /= d; ly /= d; lz /= d;
+            const ndl = nX * lx + nY * ly + nZ * lz;
+            if (ndl <= 0) continue;
+            const fall = (1 / d2) * Math.max(0, 1 - d / P.dist);
+            const k = ndl * fall;
+            er += P.r * k; eg += P.g * k; eb += P.b * k;
+          }
+
+          // 上一轮的间接光：命中点本身也在被别的表面照亮
+          if (prev) {
+            const gi = sampleField(prev, hx, hy, hz);
+            er += gi[0]; eg += gi[1]; eb += gi[2];
+          }
+
+          if (er + eg + eb < 1e-6) continue;
+
+          const rr = hitBox.r, gg = hitBox.g, bb = hitBox.b;
+
+          const w = INV_PI * cosv;
+          ar += rr * er * w;
+          ag += gg * eg * w;
+          ab += bb * eb * w;
+
+          if (!Number.isFinite(ar) && !window.__nanDbg) {
+            window.__nanDbg = true;
+            console.log('[probe] NaN! s=' + s + ' t=' + t +
+              ' rr=' + rr + ' gg=' + gg + ' er=' + er + ' w=' + w +
+              ' albedo=' + JSON.stringify({ r: hitBox.r, g: hitBox.g, b: hitBox.b }) +
+              ' box=' + JSON.stringify({ x0: hitBox.x0, y0: hitBox.y0, z0: hitBox.z0,
+                                          x1: hitBox.x1, y1: hitBox.y1, z1: hitBox.z1 }) +
+              ' n=' + [nX, nY, nZ].join(',') +
+              ' probe=' + [px, py, pz].join(','));
+          }
+        }
+
+        // 4π/N 的归一化：E = (4π/N) Σ L，L 已含 1/π
+        const o = idx;
+        data[o * 4] = ar * norm;
+        data[o * 4 + 1] = ag * norm;
+        data[o * 4 + 2] = ab * norm;
+        data[o * 4 + 3] = 1.0;
+        idx++;
+      }
+    }
+  }
+
+    // 每轮都兜一次底，避免 NaN 在迭代里被放大
+    for (let i = 0; i < data.length; i++) {
+      if (!Number.isFinite(data[i])) data[i] = 0;
+    }
+    prev = data;
+  }
+
+  // 个别探针落在几何体内部或数值退化时会算出非有限值；一旦进到着色器里
+  // 会把整个像素污染成 NaN（画面全黑），所以先兜一遍底
+  let bad = 0;
+  for (let i = 0; i < data.length; i++) {
+    if (!Number.isFinite(data[i])) { data[i] = 0; bad++; }
+  }
+  if (bad) console.log('[probe] sanitized ' + bad + ' non-finite texels');
+
+  const tex = new THREE.DataTexture(
+    data, nx, ny * nz, THREE.RGBAFormat, THREE.FloatType
+  );
+  tex.magFilter = THREE.NearestFilter;
+  tex.minFilter = THREE.NearestFilter;
+  tex.generateMipmaps = false;
+  tex.needsUpdate = true;
+  PROBE.texture = tex;
+
+  PROBE.bakeMs = Math.round(performance.now() - t0);
+  console.log('[probe] occluders=' + boxes.length + ' probes=' + (nx * ny * nz) +
+              ' dirs=' + NDIR + ' rays=' + (nx * ny * nz * NDIR));
+  return PROBE.bakeMs;
+}
+
+/* ---- 把探针采样注入到所有 PBR 材质 ---- */
+const PROBE_GLSL_PARS = `
+uniform sampler2D uProbeTex;
+uniform vec3  uProbeMin;
+uniform vec3  uProbeMax;
+uniform vec3  uProbeDim;
+uniform float uProbeStrength;
+varying vec3 vProbePos;
+varying vec3 vProbeN;
+
+vec3 probeFetch(vec3 i) {
+  vec2 uv = vec2(
+    (i.x + 0.5) / uProbeDim.x,
+    (i.y * uProbeDim.z + i.z + 0.5) / (uProbeDim.y * uProbeDim.z)
+  );
+  return texture2D(uProbeTex, uv).rgb;
+}
+
+vec3 probeSample(vec3 p) {
+  vec3 c = clamp((p - uProbeMin) / (uProbeMax - uProbeMin), 0.0, 1.0);
+  vec3 g = c * (uProbeDim - 1.0);
+  vec3 i0 = floor(g);
+  vec3 f  = g - i0;
+  vec3 i1 = min(i0 + 1.0, uProbeDim - 1.0);
+
+  vec3 c000 = probeFetch(vec3(i0.x, i0.y, i0.z));
+  vec3 c100 = probeFetch(vec3(i1.x, i0.y, i0.z));
+  vec3 c010 = probeFetch(vec3(i0.x, i1.y, i0.z));
+  vec3 c110 = probeFetch(vec3(i1.x, i1.y, i0.z));
+  vec3 c001 = probeFetch(vec3(i0.x, i0.y, i1.z));
+  vec3 c101 = probeFetch(vec3(i1.x, i0.y, i1.z));
+  vec3 c011 = probeFetch(vec3(i0.x, i1.y, i1.z));
+  vec3 c111 = probeFetch(vec3(i1.x, i1.y, i1.z));
+
+  vec3 c00 = mix(c000, c100, f.x);
+  vec3 c10 = mix(c010, c110, f.x);
+  vec3 c01 = mix(c001, c101, f.x);
+  vec3 c11 = mix(c011, c111, f.x);
+
+  return mix(mix(c00, c10, f.y), mix(c01, c11, f.y), f.z);
+}
+`;
+
+function injectProbeGI(mat) {
+  if (!mat || mat.userData.probeGI) return;
+  if (!mat.isMeshStandardMaterial) return;
+  mat.userData.probeGI = true;
+
+  const prevCompile = mat.onBeforeCompile;
+  mat.onBeforeCompile = function (shader, r) {
+    if (prevCompile) prevCompile.call(this, shader, r);
+
+    shader.uniforms.uProbeTex = { value: PROBE.texture };
+    shader.uniforms.uProbeMin = { value: PROBE.min };
+    shader.uniforms.uProbeMax = { value: PROBE.max };
+    shader.uniforms.uProbeDim =
+      { value: new THREE.Vector3(PROBE.nx, PROBE.ny, PROBE.nz) };
+    shader.uniforms.uProbeStrength = { value: PROBE.strength };
+
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vProbePos;\nvarying vec3 vProbeN;\n')
+      .replace('#include <worldpos_vertex>',
+        '#include <worldpos_vertex>\n' +
+        '  vProbePos = (modelMatrix * vec4(transformed, 1.0)).xyz;\n' +
+        '  vProbeN = normalize(mat3(modelMatrix) * normal);\n');
+
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', '#include <common>\n' + PROBE_GLSL_PARS)
+      .replace('#include <lights_fragment_end>',
+        `#include <lights_fragment_end>
+  {
+    // 沿法线往房间内退 0.30m 再采样：紧贴表面的那层探针只能看见自己这面墙，
+    // 背光墙面会被读成接近纯黑，退回房间内部才拿得到真正的多次反弹
+    vec3 giIrr = probeSample(vProbePos + vProbeN * 0.30) * uProbeStrength;
+    reflectedLight.indirectDiffuse += giIrr * RECIPROCAL_PI * diffuseColor.rgb;
+  }`);
+  };
+
+  mat.needsUpdate = true;
+}
+
+function injectProbeGIAll() {
+  const seen = new Set();
+  scene.traverse((o) => {
+    if (!o.isMesh) return;
+    const m = o.material;
+    if (!m) return;
+    const arr = Array.isArray(m) ? m : [m];
+    for (const one of arr) {
+      if (seen.has(one)) continue;
+      seen.add(one);
+      injectProbeGI(one);
+    }
+  });
+  return seen.size;
+}
+
+let composer = null;
+let sceneRT = null;
+let volPass = null;
+let ssgiPass = null;
+let bloomPass = null;
+let bokehPass = null;
+let filmPass = null;
+
+function setupPost() {
+  const w = W();
+  const h = H();
+  const dpr = renderer.getPixelRatio();
+  const dw = Math.max(2, Math.floor(w * dpr));
+  const dh = Math.max(2, Math.floor(h * dpr));
+
+  // 场景渲染目标：HalfFloat 保留 HDR，并挂一张深度纹理给体积光用
+  sceneRT = new THREE.WebGLRenderTarget(dw, dh, {
+    type: THREE.HalfFloatType,
+    format: THREE.RGBAFormat,
+    minFilter: THREE.LinearFilter,
+    magFilter: THREE.LinearFilter,
+    depthBuffer: true,
+    stencilBuffer: false,
+    generateMipmaps: false,
+    // 走 EffectComposer 之后 renderer 的 antialias 不生效，必须在这里开多重采样。
+    // 否则掠射光下的几何边缘会碎成一串亮点（墙脚那排"珍珠链"就是这么来的）
+    samples: 4,
+    depthTexture: new THREE.DepthTexture(dw, dh, THREE.UnsignedIntType),
+  });
+  sceneRT.depthTexture.minFilter = THREE.NearestFilter;
+  sceneRT.depthTexture.magFilter = THREE.NearestFilter;
+  sceneRT.texture.colorSpace = THREE.NoColorSpace;
+
+  composer = new EffectComposer(renderer, sceneRT);
+  composer.setSize(w, h);
+
+  composer.addPass(new RenderPass(scene, camera));
+
+  // 屏幕空间间接光：必须在景深之前 —— 它要读"没被模糊过"的深度与颜色，
+  // 否则已经糊开的像素会让射线命中判定全乱。
+  ssgiPass = new SSGIPass(camera, dw, dh);
+  ssgiPass.depthTexture = sceneRT.depthTexture;
+  composer.addPass(ssgiPass);
+  if (DBG.noSSGI) ssgiPass.enabled = false;
+
+  // 轻微景深：焦点落在书架上。景深很浅，只用来把"平面感"打掉一点点，
+  // 过强会让画面像玩具模型。放在体积光之前，光柱保持自身清晰度。
+  bokehPass = new BokehPass(scene, camera, {
+    focus: 6.6,
+    aperture: 0.00055,
+    maxblur: 0.0055,
+  });
+  composer.addPass(bokehPass);
+  if (DBG.noBokeh) bokehPass.enabled = false;
+
+  volPass = new VolumetricLightPass(camera, dw, dh);
+  volPass.sceneDepth = sceneRT.depthTexture;
+  volPass.sunDepth   = sunRT.depthTexture;
+  volPass.sunMatrix  = SUN_MATRIX;
+  composer.addPass(volPass);
+  if (DBG.noVol) volPass.enabled = false;
+
+  // strength / radius / threshold —— 阈值略高于 1，只让窗光与灯罩溢出
+  bloomPass = new UnrealBloomPass(new THREE.Vector2(w, h), 0.19, 0.62, 1.24);
+  composer.addPass(bloomPass);
+
+  composer.addPass(new OutputPass());
+
+  filmPass = new ShaderPass(FilmShader);
+  filmPass.uniforms.uResolution.value.set(dw, dh);
+  composer.addPass(filmPass);
+}
+
+function onWindowResize() {
+  const w = W();
+  const h = H();
+  const dpr = Math.min(window.devicePixelRatio || 1, 1.6);
+
+  renderer.setPixelRatio(dpr);
+  renderer.setSize(w, h);
+
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+
+  if (!composer) return;
+
+  const dw = Math.max(2, Math.floor(w * dpr));
+  const dh = Math.max(2, Math.floor(h * dpr));
+
+  // EffectComposer 不会同步 DepthTexture 的尺寸，必须手动改
+  if (sceneRT && sceneRT.depthTexture) {
+    sceneRT.depthTexture.image.width  = dw;
+    sceneRT.depthTexture.image.height = dh;
+    sceneRT.depthTexture.needsUpdate  = true;
+  }
+  const rt2 = composer.renderTarget2;
+  if (rt2 && rt2.depthTexture) {
+    rt2.depthTexture.image.width  = dw;
+    rt2.depthTexture.image.height = dh;
+    rt2.depthTexture.needsUpdate  = true;
+  }
+
+  composer.setPixelRatio(dpr);
+  composer.setSize(w, h);
+
+  volPass.setSize(dw, dh);
+  if (ssgiPass) ssgiPass.setSize(dw, dh);
+  bloomPass.setSize(w, h);
+  filmPass.uniforms.uResolution.value.set(dw, dh);
+
+  if (DUST.points) DUST.points.material.uniforms.uPixelRatio.value = dpr;
+}
+
+window.addEventListener('resize', onWindowResize);
+
+/* =====================================================================
+   17.  自由视角
+
+   固定机位只能看一个构图。探针场是按空间位置算的间接光，本来就与
+   摄像机无关 —— 所以把镜头交出去，转到任何角度光照都成立。
+   景深焦点跟着轨道中心走，否则一转身就全糊。
+   ===================================================================== */
+
+let controls = null;
+
+/* 房间内可站立的空间范围（墙内表面 x=±4.0 / z=±3.0 / y=0..3.0，各留 0.18m 余量） */
+const WALK = {
+  x0: -3.82, x1: 3.82,
+  y0: 0.16, y1: 2.90,
+  z0: -2.82, z1: 2.82,
+};
+
+function clampCamera() {
+  const p = camera.position;
+  let hit = false;
+  if (p.x < WALK.x0) { p.x = WALK.x0; hit = true; }
+  if (p.x > WALK.x1) { p.x = WALK.x1; hit = true; }
+  if (p.y < WALK.y0) { p.y = WALK.y0; hit = true; }
+  if (p.y > WALK.y1) { p.y = WALK.y1; hit = true; }
+  if (p.z < WALK.z0) { p.z = WALK.z0; hit = true; }
+  if (p.z > WALK.z1) { p.z = WALK.z1; hit = true; }
+
+  const t = controls.target;
+  if (t.x < WALK.x0) t.x = WALK.x0;
+  if (t.x > WALK.x1) t.x = WALK.x1;
+  if (t.y < 0.02) t.y = 0.02;
+  if (t.y > WALK.y1) t.y = WALK.y1;
+  if (t.z < WALK.z0) t.z = WALK.z0;
+  if (t.z > WALK.z1) t.z = WALK.z1;
+
+  if (hit) camera.lookAt(t);
+}
+
+/* 几个常用机位，按数字键直接跳过去 */
+const VIEWS = [
+  { key: '1', pos: [-2.95, 1.62, 2.72], target: [0.72, 1.30, -0.85] },  // 原始主视角
+  { key: '2', pos: [-3.30, 1.70, -2.30], target: [1.60, 1.30, 0.90] },  // 从书架侧看向窗与沙发
+  { key: '3', pos: [1.20, 1.58, 2.10], target: [1.40, 1.65, -2.60] },   // 面向窗与绿植
+  { key: '4', pos: [-0.40, 2.62, 2.40], target: [-1.60, 0.30, -0.60] }, // 高角度俯看茶几
+  { key: '5', pos: [-1.20, 1.20, -1.60], target: [3.40, 1.70, 0.60] },  // 窗前低角度仰视
+];
+
+function setView(i) {
+  const v = VIEWS[i];
+  if (!v) return;
+  camera.position.set(v.pos[0], v.pos[1], v.pos[2]);
+  controls.target.set(v.target[0], v.target[1], v.target[2]);
+  controls.update();
+}
+
+function setupControls() {
+  controls = new OrbitControls(camera, renderer.domElement);
+
+  // 允许用 URL 直接指定机位，便于任意角度检查：
+  //   index.html?cam=-3.0,1.6,2.7&look=0.7,1.3,-0.8
+  const q = new URLSearchParams(location.search);
+  const cam = (q.get('cam') || '').split(',').map(Number);
+  const look = (q.get('look') || '').split(',').map(Number);
+  if (look.length === 3 && look.every(Number.isFinite)) {
+    controls.target.set(look[0], look[1], look[2]);
+  } else {
+    controls.target.copy(CAM_TARGET);
+  }
+  if (cam.length === 3 && cam.every(Number.isFinite)) {
+    camera.position.set(cam[0], cam[1], cam[2]);
+  }
+
+  controls.enableDamping = true;
+  controls.dampingFactor = 0.055;
+  controls.rotateSpeed = 0.55;
+  controls.zoomSpeed = 0.8;
+  controls.panSpeed = 0.6;
+  controls.screenSpacePanning = true;
+  controls.minDistance = 0.45;
+  controls.maxDistance = 12.5;
+  controls.minPolarAngle = 0.08;
+  controls.maxPolarAngle = Math.PI * 0.53;   // 不让镜头钻到地板下面
+  controls.update();
+}
+
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'h' || e.key === 'H') {
+    const hint = document.getElementById('hint');
+    if (hint) hint.style.display = hint.style.display === 'none' ? 'block' : 'none';
+    return;
+  }
+  const n = Number(e.key);
+  if (Number.isInteger(n) && n >= 1 && n <= VIEWS.length && controls) {
+    setView(n - 1);
+  }
+});
+
+/* =====================================================================
+   18.  主循环
+   ===================================================================== */
+
+const clock = new THREE.Clock();
+let elapsed = 0;
+
+function animate() {
+  requestAnimationFrame(animate);
+  const dt = Math.min(clock.getDelta(), 0.05);
+  elapsed += dt;
+
+  if (controls) {
+    controls.update();
+    clampCamera();      // 不允许穿墙 / 钻到地板下 / 飘出房间
+    // 景深跟着轨道中心：自由看的时候焦点必须跟着走
+    if (bokehPass && bokehPass.uniforms) {
+      const d = camera.position.distanceTo(controls.target);
+      bokehPass.uniforms.focus.value = Math.max(0.4, d);
+    }
+  }
+
+  if (DUST.points) {
+    const u = DUST.points.material.uniforms;
+    u.uTime.value = elapsed;
+    u.uPixelRatio.value = renderer.getPixelRatio();
+  }
+
+  if (filmPass) filmPass.uniforms.uTime.value = elapsed;
+  if (volPass) volPass.marchMat.uniforms.uTime.value = elapsed;
+
+  updateSunMatrix();
+  composer.render(dt);
+}
+
+/* =====================================================================
+   19.  启动
+   ===================================================================== */
+
+async function boot() {
+  try {
+    await buildAllTextures();
+    setProgress(0.95, 'assembling the room');
+    await nextFrame();
+
+    buildMaterials();
+    scene.environment = buildEnvironment();
+    // IBL 压低一点：让直射阳光成为唯一的强光源，暗部才退得下去，
+    // 空中的光柱（叠加在暗背景上）才立得起来。
+    for (const k in MAT) {
+      const m = MAT[k];
+      if (m && m.isMaterial) m.envMapIntensity = 0.40;
+    }
+    buildSceneContents();
+
+    buildLights();
+
+    // —— 间接光探针场。必须在几何与灯光都就位之后、编译着色器之前烘焙，
+    //    因为材质的 onBeforeCompile 里要把纹理和包围盒塞进 uniforms。
+    setProgress(0.965, 'baking irradiance probes');
+    await nextFrame();
+    if (DBG.noGI) PROBE.strength = 0;
+    if (QS.get('gi') !== null) PROBE.strength = Math.max(0, parseFloat(QS.get('gi')) || 0);
+    const probeMs = bakeProbeField();
+    const probeCount = injectProbeGIAll();
+    console.log('[probe] ' + PROBE.nx + '×' + PROBE.ny + '×' + PROBE.nz +
+                ' grid baked in ' + probeMs + ' ms · ' + probeCount + ' materials patched');
+
+    // —— 静态的室内反射探针：一次拍摄，给有光泽的面用
+    setProgress(0.975, 'capturing room reflections');
+    await nextFrame();
+    try {
+      const reflTex = buildReflectionProbe();
+      for (const k of ['floor', 'walnut', 'metalDark', 'brass', 'ceramic', 'glass']) {
+        const m = MAT[k];
+        if (m && m.isMeshStandardMaterial) {
+          m.envMap = reflTex;
+          // 地板面积大、又是斜看，反射给太强会把木色洗成水泥灰
+          m.envMapIntensity = (k === 'floor') ? 0.30 : 0.55;
+          m.needsUpdate = true;
+        }
+      }
+      console.log('[probe] room reflection probe captured');
+    } catch (e) {
+      console.warn('[probe] reflection probe failed: ' + e.message);
+    }
+
+    // 一次性生成阴影贴图 + 太阳深度图，然后冻结（场景完全静态）
+    renderSunDepth();
+    renderer.shadowMap.autoUpdate = false;
+    if (DBG.noShadow) renderer.shadowMap.enabled = false;
+    // 诊断用：把所有网格的"接收阴影"关掉，用来区分"是阴影接收"还是"光照本身"
+    if (QS.has('noecv')) scene.traverse((o) => { if (o.isMesh) o.receiveShadow = false; });
+
+    buildDust(SUN_DIR);
+    setProgress(0.99, 'compiling shaders');
+    await nextFrame();
+
+    setupPost();
+    setupControls();
+    window.__dbg = { scene, camera, renderer, THREE, controls };
+    onWindowResize();
+
+    // 预编译，避免出现第一帧的长卡顿
+    try { renderer.compile(scene, camera); } catch (e) { /* ignore */ }
+
+    composer.render(0.016);
+
+    {
+      const im = PROBE.texture && PROBE.texture.image;
+      const sample = im && im.data ? Array.from(im.data.slice(0, 8)).map((v) => Number(v).toFixed(3)).join(',') : 'n/a';
+      console.log('[dbg] cam=' + [camera.position.x, camera.position.y, camera.position.z].map((v) => v.toFixed(2)).join(',') +
+                  ' target=' + [controls.target.x, controls.target.y, controls.target.z].map((v) => v.toFixed(2)).join(',') +
+                  ' tri=' + renderer.info.render.triangles +
+                  ' tex=' + (im ? im.width + 'x' + im.height : 'null') +
+                  ' p0=' + sample);
+    }
+
+    setProgress(1.0, 'ready');
+    await nextFrame();
+
+    const loader = document.getElementById('loader');
+    if (loader) {
+      loader.style.transition = 'opacity .8s ease';
+      loader.style.opacity = '0';
+      setTimeout(() => loader.remove(), 900);
+    }
+
+    clock.start();
+    animate();
+  } catch (err) {
+    console.error(err);
+    if (stageLabel) stageLabel.textContent = 'ERROR: ' + (err && err.message ? err.message : err);
+    if (progressBar) progressBar.style.background = '#b3402f';
+  }
+}
+
+boot();
+
+</script>
+</body>
+</html>
